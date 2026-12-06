@@ -42,12 +42,14 @@
 
 | 模块 | 路径 | 作用 |
 |------|------|------|
-| `host_cmd_queue` | `rtl/host_cmd_queue.sv` | 主机提交队列 FIFO |
+| `host_cmd_queue` | `rtl/host_cmd_queue.sv` | 单队列 FIFO（被 WRR 复用） |
+| `mq_wrr_ingress` | `rtl/mq_wrr_ingress.sv` | 按 TC 多队列 + credit WRR（镜像 C） |
 | `qos_fdp_place` | `rtl/qos_fdp_place.sv` | RUH1→reg1@64、RUH2→reg2@128 bump 分配 |
 | `ftl_l2p` | `rtl/ftl_l2p.sv` | 页级 L2P + GC suspend 计数 |
 | `nand_timing_model` | `rtl/nand_timing_model.sv` | 周期近似读写忙等待（非 ONFI PHY） |
 | `aissd_ctrl_top` | `rtl/aissd_ctrl_top.sv` | 串联数据/控制路径 |
-| TB | `tb/tb_aissd_hw_sim.sv` | 混合负载 + 自检 + VCD |
+| AXI-Lite ICD | `docs/register-map.md` · `rtl/fpga/axi_lite_mmio.sv` | Stage A MMIO + WRR 权重寄存器 |
+| TB | `tb/tb_aissd_hw_sim.sv` · `tb/tb_axi_lite_regs.sv` | 混合负载/WRR + 寄存器自检 + VCD |
 
 与 C 行为原型（`make proto`）对照：同一概念切片（io_desc / FDP / L2P / GC / NAND 统计），本路径是 **RTL + 周期近似**。
 

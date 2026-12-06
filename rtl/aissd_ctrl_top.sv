@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// AISSD HW-sim controller top: host SQ → decode → FDP → L2P → NAND → CQ.
+// AISSD HW-sim controller top:
+//   host → per-TC WRR ingress → decode → FDP → L2P → NAND → CQ
 `timescale 1ns/1ps
 
 module aissd_ctrl_top #(
   parameter int READ_CYC  = 4,
   parameter int PROG_CYC  = 8,
-  parameter int PAGES     = 256
+  parameter int PAGES     = 256,
+  parameter int NUM_TC    = 5,
+  parameter int WGT_W     = 8
 ) (
   input  logic        clk,
   input  logic        rst_n,
@@ -19,6 +22,9 @@ module aissd_ctrl_top #(
   input  logic [2:0]  cmd_tc,
   input  logic [7:0]  cmd_tag,
   input  logic [31:0] cmd_wdata,
+  // WRR weights packed {w4..w0}; 0 = parked. Defaults applied when use_default_wrr=1.
+  input  logic                  use_default_wrr,
+  input  logic [NUM_TC*WGT_W-1:0] wrr_weights_flat,
   // Completion egress
   output logic        cpl_valid,
   input  logic        cpl_ready,
@@ -32,22 +38,44 @@ module aissd_ctrl_top #(
   output logic [31:0] nand_reads,
   output logic [31:0] nand_writes,
   output logic [31:0] nand_busy_cycles,
+  output logic        wrr_grant_pulse,
+  output logic [2:0]  wrr_grant_tc,
+  output logic [31:0] wrr_grant_count0,
+  output logic [31:0] wrr_grant_count1,
+  output logic [31:0] wrr_grant_count2,
+  output logic [31:0] wrr_grant_count3,
+  output logic [31:0] wrr_grant_count4,
   input  logic        gc_resume
 );
-  localparam int CMD_W = 2+16+8+8+3+8+32; // 77 → pack to 80
+  // Packed {w4,w3,w2,w1,w0}; matches C aissd_qos_fdp_init_defaults
+  localparam logic [NUM_TC*WGT_W-1:0] DEFAULT_WRR =
+      {8'd1, 8'd2, 8'd4, 8'd4, 8'd8};
+
+  logic [NUM_TC*WGT_W-1:0] weights_eff;
+  assign weights_eff = use_default_wrr ? DEFAULT_WRR : wrr_weights_flat;
 
   // Packed command: {op[1:0], lba[15:0], nsid[7:0], ruh[7:0], tc[2:0], tag[7:0], wdata[31:0]}
   logic [79:0] cmd_pack, sq_data;
   logic        sq_valid, sq_ready;
+  logic [2:0]  sq_tc;
 
   assign cmd_pack = {3'b0, cmd_op, cmd_lba, cmd_nsid, cmd_ruh, cmd_tc, cmd_tag, cmd_wdata};
 
-  logic [4:0] sq_count_unused;
-  host_cmd_queue #(.DEPTH(16), .DATA_W(80)) u_sq (
+  logic [15:0] q_occ_unused;
+  mq_wrr_ingress #(
+    .NUM_TC(NUM_TC), .DEPTH(8), .DATA_W(80), .WGT_W(WGT_W)
+  ) u_mq (
     .clk(clk), .rst_n(rst_n),
-    .in_valid(cmd_valid), .in_ready(cmd_ready), .in_data(cmd_pack),
-    .out_valid(sq_valid), .out_ready(sq_ready), .out_data(sq_data),
-    .count_o(sq_count_unused)
+    .in_valid(cmd_valid), .in_ready(cmd_ready),
+    .in_data(cmd_pack), .in_tc(cmd_tc),
+    .weights_flat(weights_eff),
+    .out_valid(sq_valid), .out_ready(sq_ready),
+    .out_data(sq_data), .out_tc(sq_tc),
+    .grant_pulse(wrr_grant_pulse), .grant_tc(wrr_grant_tc),
+    .grant_count0(wrr_grant_count0), .grant_count1(wrr_grant_count1),
+    .grant_count2(wrr_grant_count2), .grant_count3(wrr_grant_count3),
+    .grant_count4(wrr_grant_count4),
+    .q_occ_pack(q_occ_unused)
   );
 
   logic [1:0]  d_op;
@@ -171,7 +199,7 @@ module aissd_ctrl_top #(
             hold_lba   <= d_lba;
             hold_ruh   <= d_ruh;
             hold_tag   <= d_tag;
-            hold_tc    <= d_tc;
+            hold_tc    <= (sq_tc != d_tc) ? sq_tc : d_tc;
             hold_wdata <= d_wdata;
             // nsid currently observational only in this slice
             if (d_tc == 3'd0) begin

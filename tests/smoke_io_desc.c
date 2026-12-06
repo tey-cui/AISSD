@@ -59,6 +59,38 @@ int main(void)
         return fail("wrr pick");
     }
 
+    /* Credit WRR: weights LAT=2, BW_WRITE=1 → over 12 picks expect 8:4 */
+    {
+        aissd_qos_fdp_t wq;
+        uint32_t wcur = 0;
+        uint32_t si;
+        uint32_t c_lat = 0;
+        uint32_t c_bw = 0;
+
+        aissd_qos_fdp_init_defaults(&wq);
+        for (si = 0; si < AISSD_TC_COUNT; si++) {
+            wq.wrr.weight[si] = 0;
+            wq.wrr.remain[si] = 0;
+        }
+        wq.wrr.weight[AISSD_TC_LAT_READ] = 2;
+        wq.wrr.weight[AISSD_TC_BW_WRITE] = 1;
+        for (si = 0; si < 12; si++) {
+            tc = aissd_qos_fdp_wrr_pick(&wq, &wcur);
+            if (tc == AISSD_TC_LAT_READ) {
+                c_lat++;
+            } else if (tc == AISSD_TC_BW_WRITE) {
+                c_bw++;
+            } else {
+                return fail("wrr credit unexpected tc");
+            }
+        }
+        if (c_lat != 8 || c_bw != 4) {
+            fprintf(stderr, "FAIL: wrr credit ratio lat=%u bw=%u expect 8:4\n",
+                    c_lat, c_bw);
+            return 1;
+        }
+    }
+
     wbuf = malloc(PAGE_SIZE);
     rbuf = malloc(PAGE_SIZE);
     if (!wbuf || !rbuf) {

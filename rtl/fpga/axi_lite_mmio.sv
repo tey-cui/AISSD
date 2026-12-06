@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Minimal AXI4-Lite slave: doorbells into aissd_ctrl_top + status readout.
+// Minimal AXI4-Lite slave: doorbells into aissd_ctrl_top + status / WRR readout.
+// Register map: see docs/register-map.md
 `timescale 1ns/1ps
 
 module axi_lite_mmio (
@@ -50,24 +51,34 @@ module axi_lite_mmio (
   // Soft traffic-gen enable (optional stage-B hook)
   output logic        tg_enable,
   input  logic [31:0] tg_issued,
-  input  logic [31:0] tg_completed
+  input  logic [31:0] tg_completed,
+  // WRR programming / status
+  output logic        use_default_wrr,
+  output logic [39:0] wrr_weights_flat, // 5×8b {w4..w0}
+  input  logic [2:0]  wrr_last_grant_tc,
+  input  logic [31:0] wrr_grant_count0,
+  input  logic [31:0] wrr_grant_count1,
+  input  logic [31:0] wrr_grant_count2,
+  input  logic [31:0] wrr_grant_count3,
+  input  logic [31:0] wrr_grant_count4
 );
-  // Register map (byte addresses):
-  // 0x00 CMD_CTRL  [1:0] op [10:8] tc  write: doorbell push when bit31=1
+  // Register map (byte addresses) — authoritative copy in docs/register-map.md
+  // 0x00 CMD_CTRL  [1:0] op [10:8] tc  write bit31=1 → doorbell
   // 0x04 CMD_LBA
   // 0x08 CMD_IDS   [7:0] nsid [15:8] ruh [23:16] tag
   // 0x0C CMD_WDATA
-  // 0x10 STATUS    [0] cmd_ready [1] cpl_valid [2] gc_may_run [3] busy_hint
+  // 0x10 STATUS    [0] cmd_ready [1] cpl_valid [2] gc_may_run
   // 0x14 CPL_META  [7:0] tag [9:8] status [18:16] region
   // 0x18 CPL_RDATA
-  // 0x1C GC_CTRL   write bit0 → gc_resume pulse; bit1 → tg_enable
-  // 0x20 NAND_READS
-  // 0x24 NAND_WRITES
-  // 0x28 NAND_BUSY
-  // 0x2C GC_SUSP_CNT
-  // 0x30 TG_ISSUED
-  // 0x34 TG_COMPLETED
-  // 0x38 CPL_POP   write any → accept completion (cpl_ready pulse)
+  // 0x1C GC_CTRL   bit0 pulse gc_resume; bit1 tg_enable
+  // 0x20..0x34     NAND/GC/TG stats
+  // 0x38 CPL_POP   write any → cpl_ready pulse
+  // 0x3C WRR_CFG   bit0 use_default_wrr (1=defaults)
+  // 0x40 WRR_W01   [15:0] w0 [31:16] w1
+  // 0x44 WRR_W23   [15:0] w2 [31:16] w3
+  // 0x48 WRR_W4    [7:0]  w4
+  // 0x4C WRR_LAST  [2:0]  last grant TC
+  // 0x50..0x60     WRR grant counts TC0..TC4
 
   logic [1:0]  r_op;
   logic [2:0]  r_tc;
@@ -78,6 +89,8 @@ module axi_lite_mmio (
   logic        cpl_pop;
   logic        gc_resume_r;
   logic        tg_enable_r;
+  logic        use_default_r;
+  logic [7:0]  wrr_w [0:4];
 
   logic        aw_hs, w_hs, b_wait;
   logic [7:0]  awaddr_r;
@@ -95,11 +108,12 @@ module axi_lite_mmio (
   assign cpl_ready = cpl_pop;
   assign gc_resume = gc_resume_r;
   assign tg_enable = tg_enable_r;
+  assign use_default_wrr = use_default_r;
+  assign wrr_weights_flat = {wrr_w[4], wrr_w[3], wrr_w[2], wrr_w[1], wrr_w[0]};
 
   assign s_axi_bresp = 2'b00;
   assign s_axi_rresp = 2'b00;
 
-  // Write channel
   assign aw_hs = s_axi_awvalid && s_axi_awready;
   assign w_hs  = s_axi_wvalid && s_axi_wready;
 
@@ -114,6 +128,12 @@ module axi_lite_mmio (
       r_nsid <= '0; r_ruh <= '0; r_tag <= '0; r_wdata <= '0;
       cmd_pend <= 1'b0; cpl_pop <= 1'b0; gc_resume_r <= 1'b0;
       tg_enable_r <= 1'b0;
+      use_default_r <= 1'b1;
+      wrr_w[0] <= 8'd8;
+      wrr_w[1] <= 8'd4;
+      wrr_w[2] <= 8'd4;
+      wrr_w[3] <= 8'd2;
+      wrr_w[4] <= 8'd1;
     end else begin
       cpl_pop     <= 1'b0;
       gc_resume_r <= 1'b0;
@@ -149,6 +169,21 @@ module axi_lite_mmio (
             tg_enable_r <= s_axi_wdata[1];
           end
           8'h38: cpl_pop <= 1'b1;
+          8'h3C: use_default_r <= s_axi_wdata[0];
+          8'h40: begin
+            wrr_w[0] <= s_axi_wdata[7:0];
+            wrr_w[1] <= s_axi_wdata[23:16];
+            use_default_r <= 1'b0;
+          end
+          8'h44: begin
+            wrr_w[2] <= s_axi_wdata[7:0];
+            wrr_w[3] <= s_axi_wdata[23:16];
+            use_default_r <= 1'b0;
+          end
+          8'h48: begin
+            wrr_w[4] <= s_axi_wdata[7:0];
+            use_default_r <= 1'b0;
+          end
           default: ;
         endcase
       end
@@ -161,7 +196,6 @@ module axi_lite_mmio (
     end
   end
 
-  // Read channel
   assign ar_hs = s_axi_arvalid && s_axi_arready;
 
   always_ff @(posedge clk or negedge rst_n) begin
@@ -194,6 +228,16 @@ module axi_lite_mmio (
           8'h2C: s_axi_rdata <= gc_suspend_count;
           8'h30: s_axi_rdata <= tg_issued;
           8'h34: s_axi_rdata <= tg_completed;
+          8'h3C: s_axi_rdata <= {31'd0, use_default_r};
+          8'h40: s_axi_rdata <= {8'd0, wrr_w[1], 8'd0, wrr_w[0]};
+          8'h44: s_axi_rdata <= {8'd0, wrr_w[3], 8'd0, wrr_w[2]};
+          8'h48: s_axi_rdata <= {24'd0, wrr_w[4]};
+          8'h4C: s_axi_rdata <= {29'd0, wrr_last_grant_tc};
+          8'h50: s_axi_rdata <= wrr_grant_count0;
+          8'h54: s_axi_rdata <= wrr_grant_count1;
+          8'h58: s_axi_rdata <= wrr_grant_count2;
+          8'h5C: s_axi_rdata <= wrr_grant_count3;
+          8'h60: s_axi_rdata <= wrr_grant_count4;
           default: s_axi_rdata <= 32'hDEAD_A15D;
         endcase
       end

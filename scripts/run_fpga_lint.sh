@@ -9,6 +9,7 @@ mkdir -p build/fpga
 
 FILELIST=(
   rtl/host_cmd_queue.sv
+  rtl/mq_wrr_ingress.sv
   rtl/qos_fdp_place.sv
   rtl/ftl_l2p.sv
   rtl/nand_timing_model.sv
