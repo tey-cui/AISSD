@@ -85,6 +85,11 @@ module aissd_fpga_top #(
   logic        gc_may_run;
   logic [31:0] gc_suspend_count;
   logic [31:0] nand_reads, nand_writes, nand_busy_cycles;
+  logic        use_default_wrr;
+  logic [39:0] wrr_weights_flat;
+  logic        wrr_grant_pulse;
+  logic [2:0]  wrr_grant_tc;
+  logic [31:0] wrr_g0, wrr_g1, wrr_g2, wrr_g3, wrr_g4;
 
   // When TG enabled, it owns the command stream; else MMIO.
   always_comb begin
@@ -133,7 +138,12 @@ module aissd_fpga_top #(
     .nand_reads(nand_reads), .nand_writes(nand_writes),
     .nand_busy_cycles(nand_busy_cycles),
     .gc_resume(gc_resume), .tg_enable(tg_enable_mmio),
-    .tg_issued(tg_issued), .tg_completed(tg_completed)
+    .tg_issued(tg_issued), .tg_completed(tg_completed),
+    .use_default_wrr(use_default_wrr), .wrr_weights_flat(wrr_weights_flat),
+    .wrr_last_grant_tc(wrr_grant_tc),
+    .wrr_grant_count0(wrr_g0), .wrr_grant_count1(wrr_g1),
+    .wrr_grant_count2(wrr_g2), .wrr_grant_count3(wrr_g3),
+    .wrr_grant_count4(wrr_g4)
   );
 
   simple_traffic_gen u_tg (
@@ -162,6 +172,11 @@ module aissd_fpga_top #(
     .gc_may_run(gc_may_run), .gc_suspend_count(gc_suspend_count),
     .nand_reads(nand_reads), .nand_writes(nand_writes),
     .nand_busy_cycles(nand_busy_cycles),
+    .use_default_wrr(use_default_wrr), .wrr_weights_flat(wrr_weights_flat),
+    .wrr_grant_pulse(wrr_grant_pulse), .wrr_grant_tc(wrr_grant_tc),
+    .wrr_grant_count0(wrr_g0), .wrr_grant_count1(wrr_g1),
+    .wrr_grant_count2(wrr_g2), .wrr_grant_count3(wrr_g3),
+    .wrr_grant_count4(wrr_g4),
     .gc_resume(gc_resume)
   );
 

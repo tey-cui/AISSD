@@ -18,6 +18,7 @@ extern "C" {
 
 typedef struct aissd_wrr_cfg {
     uint16_t weight[AISSD_TC_COUNT]; /* relative WRR weights; 0 = parked */
+    uint16_t remain[AISSD_TC_COUNT]; /* credit bucket; refilled from weight */
 } aissd_wrr_cfg_t;
 
 typedef struct aissd_ruh_map_entry {
@@ -60,9 +61,20 @@ uint16_t aissd_qos_fdp_region_for_ruh(const aissd_qos_fdp_t *q, uint16_t ruh);
 /* Allocate next free PBA in region; returns UINT64_MAX on failure. */
 uint64_t aissd_qos_fdp_alloc_pba(aissd_qos_fdp_t *q, uint16_t region_id);
 
-/* Next traffic class under WRR (RR fallback when all weights equal). */
+/*
+ * Next traffic class under credit-based weighted round-robin.
+ * Algorithm (mirrored by rtl/mq_wrr_ingress.sv):
+ *   1) From *cursor, find first TC with remain[tc] > 0 (and weight > 0).
+ *   2) If none, refill remain[tc] = weight[tc] for all TC, then retry.
+ *   3) Decrement remain[picked]; advance *cursor past picked.
+ * Optional eligible[TC_COUNT]: non-NULL and eligible[tc]==0 skips that TC
+ * (used when caller knows a TC has no pending work). NULL ⇒ all eligible.
+ */
 aissd_traffic_class_t aissd_qos_fdp_wrr_pick(aissd_qos_fdp_t *q,
                                              uint32_t *cursor);
+
+aissd_traffic_class_t aissd_qos_fdp_wrr_pick_eligible(
+    aissd_qos_fdp_t *q, uint32_t *cursor, const uint8_t *eligible);
 
 #ifdef __cplusplus
 }

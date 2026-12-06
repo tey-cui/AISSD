@@ -9,6 +9,8 @@
 
 void aissd_qos_fdp_init_defaults(aissd_qos_fdp_t *q)
 {
+    uint32_t i;
+
     if (!q) {
         return;
     }
@@ -18,6 +20,9 @@ void aissd_qos_fdp_init_defaults(aissd_qos_fdp_t *q)
     q->wrr.weight[AISSD_TC_BW_WRITE] = 4;
     q->wrr.weight[AISSD_TC_META] = 2;
     q->wrr.weight[AISSD_TC_BG] = 1;
+    for (i = 0; i < AISSD_TC_COUNT; i++) {
+        q->wrr.remain[i] = 0;
+    }
 }
 
 int aissd_qos_fdp_apply_line(aissd_qos_fdp_t *q, const char *line)
@@ -41,6 +46,10 @@ int aissd_qos_fdp_apply_line(aissd_qos_fdp_t *q, const char *line)
             return -1;
         }
         q->wrr.weight[tc] = (uint16_t)weight;
+        /* Force refill on next pick so new weights take effect cleanly. */
+        for (i = 0; i < AISSD_TC_COUNT; i++) {
+            q->wrr.remain[i] = 0;
+        }
         return 0;
     }
     if (sscanf(line, "ruh %u %u", &ruh, &region) == 2) {
@@ -108,23 +117,86 @@ uint64_t aissd_qos_fdp_alloc_pba(aissd_qos_fdp_t *q, uint16_t region_id)
     return pba;
 }
 
-aissd_traffic_class_t aissd_qos_fdp_wrr_pick(aissd_qos_fdp_t *q, uint32_t *cursor)
+static int tc_eligible(const uint8_t *eligible, uint32_t tc)
+{
+    if (!eligible) {
+        return 1;
+    }
+    return eligible[tc] != 0;
+}
+
+static void wrr_refill(aissd_qos_fdp_t *q)
+{
+    uint32_t i;
+
+    for (i = 0; i < AISSD_TC_COUNT; i++) {
+        q->wrr.remain[i] = q->wrr.weight[i];
+    }
+}
+
+static int wrr_any_ready(const aissd_qos_fdp_t *q, const uint8_t *eligible)
+{
+    uint32_t i;
+
+    for (i = 0; i < AISSD_TC_COUNT; i++) {
+        if (q->wrr.remain[i] > 0 && tc_eligible(eligible, i)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int wrr_any_weight(const aissd_qos_fdp_t *q, const uint8_t *eligible)
+{
+    uint32_t i;
+
+    for (i = 0; i < AISSD_TC_COUNT; i++) {
+        if (q->wrr.weight[i] > 0 && tc_eligible(eligible, i)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+aissd_traffic_class_t aissd_qos_fdp_wrr_pick_eligible(aissd_qos_fdp_t *q,
+                                                      uint32_t *cursor,
+                                                      const uint8_t *eligible)
 {
     uint32_t start;
     uint32_t i;
     uint32_t idx;
+    int pass;
 
     if (!q || !cursor) {
         return AISSD_TC_LAT_READ;
     }
-    start = *cursor % AISSD_TC_COUNT;
-    for (i = 0; i < AISSD_TC_COUNT; i++) {
-        idx = (start + i) % AISSD_TC_COUNT;
-        if (q->wrr.weight[idx] > 0) {
-            *cursor = idx + 1;
-            return (aissd_traffic_class_t)idx;
+
+    for (pass = 0; pass < 2; pass++) {
+        if (!wrr_any_ready(q, eligible)) {
+            if (!wrr_any_weight(q, eligible)) {
+                *cursor = (*cursor + 1) % AISSD_TC_COUNT;
+                return AISSD_TC_LAT_READ;
+            }
+            wrr_refill(q);
         }
+        start = *cursor % AISSD_TC_COUNT;
+        for (i = 0; i < AISSD_TC_COUNT; i++) {
+            idx = (start + i) % AISSD_TC_COUNT;
+            if (q->wrr.remain[idx] > 0 && tc_eligible(eligible, idx)) {
+                q->wrr.remain[idx]--;
+                *cursor = idx + 1;
+                return (aissd_traffic_class_t)idx;
+            }
+        }
+        /* Refill already tried; force another refill path. */
+        wrr_refill(q);
     }
-    *cursor = start + 1;
+
+    *cursor = (*cursor + 1) % AISSD_TC_COUNT;
     return AISSD_TC_LAT_READ;
+}
+
+aissd_traffic_class_t aissd_qos_fdp_wrr_pick(aissd_qos_fdp_t *q, uint32_t *cursor)
+{
+    return aissd_qos_fdp_wrr_pick_eligible(q, cursor, NULL);
 }
