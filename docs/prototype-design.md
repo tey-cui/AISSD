@@ -107,7 +107,8 @@ Host traffic (AI patterns)
 | `AISSD_PAT_EMBED_RAND` | 伪随机小粒度读 | `TC_LAT_READ` | embedding / ANN 探查 |
 | `AISSD_PAT_CKPT_SEQ` | 顺序写 | `TC_BW_WRITE` | checkpoint；配独立 RUH |
 
-Demo 默认：NS1 上双队列读争用 + NS2 checkpoint 写；checkpoint 走 RUH=2 → region 2，与热读区隔离。
+Demo 默认：NS1 上双队列读争用 + NS2 checkpoint 写；checkpoint 走 RUH=2 → region 2，与热读区隔离。  
+WP2 深化见 [`qos-fdp-deepen.md`](./qos-fdp-deepen.md)：`ns` 亲和、`selfcheck`、NS 作用域 L2P、eligible WRR 下读优先/GC 挂起。
 
 ---
 

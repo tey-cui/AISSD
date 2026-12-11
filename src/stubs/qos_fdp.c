@@ -27,7 +27,7 @@ void aissd_qos_fdp_init_defaults(aissd_qos_fdp_t *q)
 
 int aissd_qos_fdp_apply_line(aissd_qos_fdp_t *q, const char *line)
 {
-    unsigned tc, weight, ruh, region;
+    unsigned tc, weight, ruh, region, nsid;
     unsigned long long base, count;
     uint32_t i;
 
@@ -79,7 +79,17 @@ int aissd_qos_fdp_apply_line(aissd_qos_fdp_t *q, const char *line)
         q->regions[region].pba_base = (uint64_t)base;
         q->regions[region].pba_count = (uint64_t)count;
         q->regions[region].next_free = 0;
+        q->regions[region].alloc_count = 0;
         q->regions[region].valid = 1;
+        return 0;
+    }
+    if (sscanf(line, "ns %u %u", &nsid, &region) == 2) {
+        if (nsid == 0 || nsid >= AISSD_FDP_MAX_NS ||
+            region >= AISSD_FDP_MAX_REGIONS) {
+            return -1;
+        }
+        q->ns_home[nsid].home_region = (uint16_t)region;
+        q->ns_home[nsid].valid = 1;
         return 0;
     }
     return -1;
@@ -100,6 +110,24 @@ uint16_t aissd_qos_fdp_region_for_ruh(const aissd_qos_fdp_t *q, uint16_t ruh)
     return 0;
 }
 
+uint16_t aissd_qos_fdp_region_for_io(const aissd_qos_fdp_t *q, uint32_t nsid,
+                                    uint16_t ruh)
+{
+    uint16_t region;
+
+    if (!q) {
+        return 0;
+    }
+    region = aissd_qos_fdp_region_for_ruh(q, ruh);
+    if (region != 0) {
+        return region;
+    }
+    if (nsid > 0 && nsid < AISSD_FDP_MAX_NS && q->ns_home[nsid].valid) {
+        return q->ns_home[nsid].home_region;
+    }
+    return 0;
+}
+
 uint64_t aissd_qos_fdp_alloc_pba(aissd_qos_fdp_t *q, uint16_t region_id)
 {
     aissd_region_layout_t *r;
@@ -114,7 +142,96 @@ uint64_t aissd_qos_fdp_alloc_pba(aissd_qos_fdp_t *q, uint16_t region_id)
     }
     pba = r->pba_base + r->next_free;
     r->next_free++;
+    r->alloc_count++;
     return pba;
+}
+
+int aissd_qos_fdp_pba_in_region(const aissd_qos_fdp_t *q, uint16_t region_id,
+                               uint64_t pba)
+{
+    const aissd_region_layout_t *r;
+
+    if (!q || region_id >= AISSD_FDP_MAX_REGIONS) {
+        return 0;
+    }
+    r = &q->regions[region_id];
+    if (!r->valid || r->pba_count == 0) {
+        return 0;
+    }
+    return (pba >= r->pba_base) && (pba < r->pba_base + r->pba_count);
+}
+
+int aissd_qos_fdp_regions_disjoint(const aissd_qos_fdp_t *q, uint16_t a,
+                                  uint16_t b)
+{
+    const aissd_region_layout_t *ra;
+    const aissd_region_layout_t *rb;
+    uint64_t a0, a1, b0, b1;
+
+    if (!q || a >= AISSD_FDP_MAX_REGIONS || b >= AISSD_FDP_MAX_REGIONS ||
+        a == b) {
+        return 0;
+    }
+    ra = &q->regions[a];
+    rb = &q->regions[b];
+    if (!ra->valid || !rb->valid) {
+        return 0;
+    }
+    a0 = ra->pba_base;
+    a1 = ra->pba_base + ra->pba_count;
+    b0 = rb->pba_base;
+    b1 = rb->pba_base + rb->pba_count;
+    return (a1 <= b0) || (b1 <= a0);
+}
+
+int aissd_qos_fdp_selfcheck(const aissd_qos_fdp_t *q)
+{
+    uint32_t i;
+    uint32_t j;
+    uint16_t rid;
+
+    if (!q) {
+        return -1;
+    }
+
+    for (i = 0; i < q->ruh_count; i++) {
+        if (!q->ruh_table[i].valid) {
+            continue;
+        }
+        rid = q->ruh_table[i].region_id;
+        if (rid >= AISSD_FDP_MAX_REGIONS || !q->regions[rid].valid ||
+            q->regions[rid].pba_count == 0) {
+            return -1;
+        }
+    }
+
+    for (i = 0; i < AISSD_FDP_MAX_NS; i++) {
+        if (!q->ns_home[i].valid) {
+            continue;
+        }
+        rid = q->ns_home[i].home_region;
+        if (rid >= AISSD_FDP_MAX_REGIONS || !q->regions[rid].valid) {
+            return -1;
+        }
+    }
+
+    for (i = 0; i < AISSD_FDP_MAX_REGIONS; i++) {
+        if (!q->regions[i].valid) {
+            continue;
+        }
+        if (q->regions[i].pba_count == 0) {
+            return -1;
+        }
+        for (j = i + 1; j < AISSD_FDP_MAX_REGIONS; j++) {
+            if (!q->regions[j].valid) {
+                continue;
+            }
+            if (!aissd_qos_fdp_regions_disjoint(q, (uint16_t)i, (uint16_t)j)) {
+                return -1;
+            }
+        }
+    }
+    return 0;
 }
 
 static int tc_eligible(const uint8_t *eligible, uint32_t tc)

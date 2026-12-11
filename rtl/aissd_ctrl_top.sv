@@ -117,7 +117,7 @@ module aissd_ctrl_top #(
 
   logic [1:0]  hold_op;
   logic [15:0] hold_lba;
-  logic [7:0]  hold_ruh, hold_tag;
+  logic [7:0]  hold_nsid, hold_ruh, hold_tag;
   logic [2:0]  hold_tc, hold_region;
   logic [31:0] hold_wdata, hold_rdata;
   logic [15:0] hold_pba;
@@ -137,7 +137,7 @@ module aissd_ctrl_top #(
   qos_fdp_place u_fdp (
     .clk(clk), .rst_n(rst_n),
     .req_valid(pl_valid), .req_ready(pl_ready),
-    .ruh(hold_ruh), .is_write(hold_op == 2'd1),
+    .ruh(hold_ruh), .nsid(hold_nsid), .is_write(hold_op == 2'd1),
     .fallback_pba(hold_lba),
     .rsp_valid(pl_rsp_valid), .rsp_ready(pl_rsp_ready),
     .pba_o(pl_pba), .region_o(pl_region)
@@ -182,6 +182,7 @@ module aissd_ctrl_top #(
       lat_pulse   <= 1'b0;
       hold_op     <= '0;
       hold_lba    <= '0;
+      hold_nsid   <= '0;
       hold_ruh    <= '0;
       hold_tag    <= '0;
       hold_tc     <= '0;
@@ -197,11 +198,11 @@ module aissd_ctrl_top #(
           if (sq_valid) begin
             hold_op    <= d_op;
             hold_lba   <= d_lba;
+            hold_nsid  <= d_nsid;
             hold_ruh   <= d_ruh;
             hold_tag   <= d_tag;
             hold_tc    <= (sq_tc != d_tc) ? sq_tc : d_tc;
             hold_wdata <= d_wdata;
-            // nsid currently observational only in this slice
             if (d_tc == 3'd0) begin
               lat_pulse <= 1'b1;
             end

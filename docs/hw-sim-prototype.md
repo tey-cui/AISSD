@@ -44,7 +44,7 @@
 |------|------|------|
 | `host_cmd_queue` | `rtl/host_cmd_queue.sv` | 单队列 FIFO（被 WRR 复用） |
 | `mq_wrr_ingress` | `rtl/mq_wrr_ingress.sv` | 按 TC 多队列 + credit WRR（镜像 C） |
-| `qos_fdp_place` | `rtl/qos_fdp_place.sv` | RUH1→reg1@64、RUH2→reg2@128 bump 分配 |
+| `qos_fdp_place` | `rtl/qos_fdp_place.sv` | RUH1→reg1@64、RUH2→reg2@128；ruh=0 时 NS1/NS2 home |
 | `ftl_l2p` | `rtl/ftl_l2p.sv` | 页级 L2P + GC suspend 计数 |
 | `nand_timing_model` | `rtl/nand_timing_model.sv` | 周期近似读写忙等待（非 ONFI PHY） |
 | `aissd_ctrl_top` | `rtl/aissd_ctrl_top.sv` | 串联数据/控制路径 |
@@ -109,9 +109,10 @@ hw_sim: PASS
 
 1. **提交→完成闭环**：seed 写 + KV 读 + checkpoint 写全部完成且无错误状态。  
 2. **读数据一致性**：对已写入 LBA 的读回匹配。  
-3. **FDP 放置**：checkpoint（RUH=2）完成包上报 `region==2`。  
-4. **读优先 GC 钩子**：`TC_LAT_READ` 后 `gc_may_run==0`；`gc_resume` 后恢复。  
-5. **NAND 忙时序**：`nand_busy_cycles` / read/write 计数非零（周期模型在跑）。
+3. **FDP 放置**：checkpoint（RUH=2）→ `region==2`；热写（RUH=1）→ `region==1`；NS home（ruh=0）。  
+4. **读优先 GC 钩子**：混合 WRR 相位与 `TC_LAT_READ` 后 `gc_may_run==0`；`gc_resume` 后恢复。  
+5. **NAND 忙时序**：`nand_busy_cycles` / read/write 计数非零（周期模型在跑）。  
+6. **WP2 深化说明**：[`qos-fdp-deepen.md`](./qos-fdp-deepen.md)。
 
 ---
 
