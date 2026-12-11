@@ -58,12 +58,18 @@ void aissd_ftl_gc_resume(aissd_ftl_t *ftl);
  */
 int aissd_ftl_gc_tick(aissd_ftl_t *ftl);
 
-/* Simple L2P helpers (page-granularity). */
-uint64_t aissd_ftl_l2p_lookup(aissd_ftl_t *ftl, uint64_t lba);
-aissd_status_t aissd_ftl_l2p_update(aissd_ftl_t *ftl, uint64_t lba,
-                                    uint64_t pba);
+/*
+ * Simple L2P helpers (page-granularity), namespace-scoped.
+ * Slot = (nsid-1)*AISSD_FTL_LBA_PER_NS + lba; nsid 0 treated as 1.
+ */
+#define AISSD_FTL_MAX_NS 4
+#define AISSD_FTL_LBA_PER_NS 2048
 
-/* Resolve FDP placement region and next free PBA hint for a descriptor. */
+uint64_t aissd_ftl_l2p_lookup(aissd_ftl_t *ftl, uint32_t nsid, uint64_t lba);
+aissd_status_t aissd_ftl_l2p_update(aissd_ftl_t *ftl, uint32_t nsid,
+                                    uint64_t lba, uint64_t pba);
+
+/* Resolve FDP placement region (RUH map, else NS home) for a descriptor. */
 uint16_t aissd_ftl_resolve_region(aissd_ftl_t *ftl, const aissd_io_desc_t *desc);
 
 const aissd_ftl_stats_t *aissd_ftl_stats(const aissd_ftl_t *ftl);

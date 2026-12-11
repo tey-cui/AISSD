@@ -132,6 +132,30 @@ static aissd_io_desc_t *sq_pop_tc(aissd_sq_t *q, aissd_traffic_class_t tc)
     return d;
 }
 
+static void build_eligible_mask(const aissd_proto_ctrl_t *c, uint8_t *eligible)
+{
+    uint32_t qid;
+    uint32_t i;
+    uint32_t idx;
+    const aissd_sq_t *q;
+    uint8_t tc;
+
+    memset(eligible, 0, AISSD_TC_COUNT);
+    for (qid = 0; qid < c->num_queues; qid++) {
+        q = &c->sq[qid];
+        for (i = 0; i < q->count; i++) {
+            idx = (q->head + i) % AISSD_PROTO_SQ_DEPTH;
+            if (!q->slots[idx]) {
+                continue;
+            }
+            tc = q->slots[idx]->traffic_class;
+            if (tc < AISSD_TC_COUNT) {
+                eligible[tc] = 1;
+            }
+        }
+    }
+}
+
 uint32_t aissd_proto_drain(aissd_proto_ctrl_t *c, uint32_t max_ops)
 {
     uint32_t done = 0;
@@ -143,6 +167,7 @@ uint32_t aissd_proto_drain(aissd_proto_ctrl_t *c, uint32_t max_ops)
     uint32_t qid;
     uint32_t i;
     uint32_t hq;
+    uint8_t eligible[AISSD_TC_COUNT];
 
     if (!c || max_ops == 0) {
         return 0;
@@ -153,7 +178,9 @@ uint32_t aissd_proto_drain(aissd_proto_ctrl_t *c, uint32_t max_ops)
     while (done < max_ops && idle_rounds < c->num_queues * AISSD_TC_COUNT + 2) {
         prefer = AISSD_TC_LAT_READ;
         if (c->qos) {
-            prefer = aissd_qos_fdp_wrr_pick(c->qos, &c->wrr_cursor);
+            build_eligible_mask(c, eligible);
+            prefer = aissd_qos_fdp_wrr_pick_eligible(c->qos, &c->wrr_cursor,
+                                                    eligible);
         }
         desc = NULL;
 

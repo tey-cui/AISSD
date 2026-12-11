@@ -31,12 +31,17 @@ module tb_aissd_hw_sim;
   int unsigned completed;
   int unsigned errors;
   int unsigned ckpt_region2;
+  int unsigned hot_region1;
+  int unsigned ns_home_region1;
+  int unsigned ns_home_region2;
   int unsigned kv_reads;
   int unsigned wrr_phase_grants;
   bit [31:0]   exp_data [0:255];
   bit          exp_valid [0:255];
   bit [1:0]    pending_tag_op [0:255];
   bit [15:0]   pending_tag_lba [0:255];
+  bit [7:0]    pending_tag_nsid [0:255];
+  bit [7:0]    pending_tag_ruh [0:255];
   bit          pending_tag_is_wr [0:255];
   bit          tag_inflight [0:255];
 
@@ -99,6 +104,8 @@ module tb_aissd_hw_sim;
       tag_inflight[tag]      = 1'b1;
       pending_tag_op[tag]    = op;
       pending_tag_lba[tag]   = lba;
+      pending_tag_nsid[tag]  = nsid;
+      pending_tag_ruh[tag]   = ruh;
       pending_tag_is_wr[tag] = (op == 2'd1);
       if (op == 2'd1) begin
         exp_data[lba[7:0]]  = wdata;
@@ -120,8 +127,38 @@ module tb_aissd_hw_sim;
         errors = errors + 1;
       end else begin
         if (pending_tag_is_wr[cpl_tag]) begin
-          if (pending_tag_lba[cpl_tag] >= 16'd40 && cpl_region == 3'd2) begin
+          if (pending_tag_ruh[cpl_tag] == 8'd1 && cpl_region == 3'd1) begin
+            hot_region1 = hot_region1 + 1;
+          end
+          if (pending_tag_ruh[cpl_tag] == 8'd2 && cpl_region == 3'd2) begin
             ckpt_region2 = ckpt_region2 + 1;
+          end
+          if (pending_tag_ruh[cpl_tag] == 8'd0 &&
+              pending_tag_nsid[cpl_tag] == 8'd1 && cpl_region == 3'd1) begin
+            ns_home_region1 = ns_home_region1 + 1;
+          end
+          if (pending_tag_ruh[cpl_tag] == 8'd0 &&
+              pending_tag_nsid[cpl_tag] == 8'd2 && cpl_region == 3'd2) begin
+            ns_home_region2 = ns_home_region2 + 1;
+          end
+          // Placement self-check: RUH/NS must not cross into the other region.
+          if (pending_tag_ruh[cpl_tag] == 8'd1 && cpl_region != 3'd1) begin
+            $display("ERROR: RUH1 write not in region1 (got %0d)", cpl_region);
+            errors = errors + 1;
+          end
+          if (pending_tag_ruh[cpl_tag] == 8'd2 && cpl_region != 3'd2) begin
+            $display("ERROR: RUH2 write not in region2 (got %0d)", cpl_region);
+            errors = errors + 1;
+          end
+          if (pending_tag_nsid[cpl_tag] == 8'd1 &&
+              pending_tag_ruh[cpl_tag] == 8'd2) begin
+            $display("ERROR: NS1 must not issue RUH2 in this TB stimulus");
+            errors = errors + 1;
+          end
+          if (pending_tag_nsid[cpl_tag] == 8'd2 &&
+              pending_tag_ruh[cpl_tag] == 8'd1) begin
+            $display("ERROR: NS2 must not issue RUH1 in this TB stimulus");
+            errors = errors + 1;
           end
         end else if (exp_valid[pending_tag_lba[cpl_tag][7:0]] &&
                      cpl_rdata !== exp_data[pending_tag_lba[cpl_tag][7:0]]) begin
@@ -145,7 +182,9 @@ module tb_aissd_hw_sim;
     cpl_ready = 1;
     gc_resume = 0;
     issued = 0; completed = 0; errors = 0;
-    ckpt_region2 = 0; kv_reads = 0; wrr_phase_grants = 0;
+    ckpt_region2 = 0; hot_region1 = 0;
+    ns_home_region1 = 0; ns_home_region2 = 0;
+    kv_reads = 0; wrr_phase_grants = 0;
     for (t = 0; t < 256; t = t + 1) begin
       exp_valid[t] = 0;
       tag_inflight[t] = 0;
@@ -156,7 +195,7 @@ module tb_aissd_hw_sim;
     rst_n = 1;
     repeat (2) @(posedge clk);
 
-    // ---- Phase A: seed writes (TC_BW_WRITE=2) ----
+    // ---- Phase A: seed writes via NS home (ruh=0, nsid=1 → region1) ----
     for (seed_i = 0; seed_i < 8; seed_i = seed_i + 1) begin
       issue_cmd(2'd1, seed_i[15:0], 8'd1, 8'd0, 3'd2, seed_i[7:0],
                 32'hA000_0000 + seed_i[31:0]);
@@ -166,6 +205,23 @@ module tb_aissd_hw_sim;
 
     if (!gc_may_run) begin
       $display("ERROR: GC should be runnable before LAT_READ");
+      errors = errors + 1;
+    end
+    if (ns_home_region1 < 4) begin
+      $display("ERROR: NS1 home placement expected region1, got %0d",
+               ns_home_region1);
+      errors = errors + 1;
+    end
+
+    // ---- Phase A2: NS2 home writes (ruh=0) must land in region2 ----
+    for (t = 0; t < 4; t = t + 1) begin
+      issue_cmd(2'd1, 16'(120 + t), 8'd2, 8'd0, 3'd2, 8'(200 + t),
+                32'hD000_0000 + t[31:0]);
+    end
+    while (completed < issued) @(posedge clk);
+    if (ns_home_region2 < 2) begin
+      $display("ERROR: NS2 home placement expected region2, got %0d",
+               ns_home_region2);
       errors = errors + 1;
     end
 
@@ -213,9 +269,20 @@ module tb_aissd_hw_sim;
       end
     end
 
-    // ---- Phase C: original LAT_READ + checkpoint mix ----
+    // Under mixed LAT_READ + BW_WRITE, GC must already be suspended.
+    if (gc_may_run) begin
+      $display("ERROR: expected GC suspended during mixed WRR phase");
+      errors = errors + 1;
+    end
+
+    // ---- Phase C: LAT_READ + RUH-mapped hot/checkpoint mix ----
     for (t = 0; t < 8; t = t + 1) begin
       issue_cmd(2'd0, t[15:0], 8'd1, 8'd1, 3'd0, 8'(16 + t), 32'h0);
+    end
+
+    for (t = 0; t < 4; t = t + 1) begin
+      issue_cmd(2'd1, 16'(96 + t), 8'd1, 8'd1, 3'd2, 8'(96 + t),
+                32'hE000_0000 + t[31:0]);
     end
 
     for (t = 0; t < 8; t = t + 1) begin
@@ -243,6 +310,11 @@ module tb_aissd_hw_sim;
                ckpt_region2);
       errors = errors + 1;
     end
+    if (hot_region1 < 2) begin
+      $display("ERROR: expected NS1/RUH1 writes in region 1, got %0d",
+               hot_region1);
+      errors = errors + 1;
+    end
     if (nand_reads == 0 || nand_writes == 0) begin
       $display("ERROR: NAND stats missing R=%0d W=%0d", nand_reads, nand_writes);
       errors = errors + 1;
@@ -266,7 +338,9 @@ module tb_aissd_hw_sim;
     $display("issued/completed : %0d / %0d", issued, completed);
     $display("errors           : %0d", errors);
     $display("kv_reads         : %0d", kv_reads);
+    $display("hot_region1      : %0d", hot_region1);
     $display("ckpt_region2     : %0d", ckpt_region2);
+    $display("ns_home r1/r2    : %0d / %0d", ns_home_region1, ns_home_region2);
     $display("gc_suspend_count : %0d", gc_suspend_count);
     $display("nand reads/writes: %0d / %0d", nand_reads, nand_writes);
     $display("nand busy_cycles : %0d", nand_busy_cycles);

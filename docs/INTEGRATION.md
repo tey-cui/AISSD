@@ -36,7 +36,7 @@ AISSD/
 
 - **WP-1** FE 契约：`io_desc` 字段草案（本仓已冻结初版）。
 - **WP-2** FTL：`submit` / `poll_complete` / `gc_*` / identity L2P。
-- **WP-3** QoS/FDP：WRR 权重 + RUH→region 表可解析。
+- **WP-3 / kickoff WP2** QoS/FDP：credit WRR + RUH/NS→region + selfcheck；见 `docs/qos-fdp-deepen.md`。
 - **WP-4** NAND 模型：固定延迟；写页→读回（`make smoke`）。
 
 ## 许可隔离

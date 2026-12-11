@@ -9,7 +9,7 @@
 #include "nand_model.h"
 
 #define AISSD_FTL_CQ_DEPTH 256
-#define AISSD_FTL_L2P_SLOTS 8192
+#define AISSD_FTL_L2P_SLOTS (AISSD_FTL_MAX_NS * AISSD_FTL_LBA_PER_NS)
 
 struct aissd_ftl {
     aissd_nand_model_t *nand;
@@ -25,6 +25,24 @@ struct aissd_ftl {
     aissd_ftl_stats_t stats;
 };
 
+static uint32_t normalize_nsid(uint32_t nsid)
+{
+    if (nsid == 0) {
+        return 1;
+    }
+    return nsid;
+}
+
+static uint32_t l2p_index(uint32_t nsid, uint64_t lba)
+{
+    uint32_t ns = normalize_nsid(nsid);
+
+    if (ns == 0 || ns > AISSD_FTL_MAX_NS || lba >= AISSD_FTL_LBA_PER_NS) {
+        return UINT32_MAX;
+    }
+    return (ns - 1) * AISSD_FTL_LBA_PER_NS + (uint32_t)lba;
+}
+
 aissd_ftl_t *aissd_ftl_create(void *nand)
 {
     aissd_ftl_t *ftl;
@@ -39,7 +57,8 @@ aissd_ftl_t *aissd_ftl_create(void *nand)
     }
     ftl->nand = (aissd_nand_model_t *)nand;
     for (i = 0; i < AISSD_FTL_L2P_SLOTS; i++) {
-        ftl->l2p[i] = i; /* identity map default */
+        /* Identity within each NS slice: PBA = local LBA (sim default). */
+        ftl->l2p[i] = (uint64_t)(i % AISSD_FTL_LBA_PER_NS);
         ftl->l2p_valid[i] = 1;
     }
     return ftl;
@@ -57,21 +76,34 @@ void aissd_ftl_set_qos(aissd_ftl_t *ftl, aissd_qos_fdp_t *qos)
     }
 }
 
-uint64_t aissd_ftl_l2p_lookup(aissd_ftl_t *ftl, uint64_t lba)
+uint64_t aissd_ftl_l2p_lookup(aissd_ftl_t *ftl, uint32_t nsid, uint64_t lba)
 {
-    if (!ftl || lba >= AISSD_FTL_L2P_SLOTS || !ftl->l2p_valid[lba]) {
+    uint32_t idx;
+
+    if (!ftl) {
         return UINT64_MAX;
     }
-    return ftl->l2p[lba];
+    idx = l2p_index(nsid, lba);
+    if (idx == UINT32_MAX || !ftl->l2p_valid[idx]) {
+        return UINT64_MAX;
+    }
+    return ftl->l2p[idx];
 }
 
-aissd_status_t aissd_ftl_l2p_update(aissd_ftl_t *ftl, uint64_t lba, uint64_t pba)
+aissd_status_t aissd_ftl_l2p_update(aissd_ftl_t *ftl, uint32_t nsid,
+                                    uint64_t lba, uint64_t pba)
 {
-    if (!ftl || lba >= AISSD_FTL_L2P_SLOTS) {
+    uint32_t idx;
+
+    if (!ftl) {
         return AISSD_ERR_INVAL;
     }
-    ftl->l2p[lba] = pba;
-    ftl->l2p_valid[lba] = 1;
+    idx = l2p_index(nsid, lba);
+    if (idx == UINT32_MAX) {
+        return AISSD_ERR_INVAL;
+    }
+    ftl->l2p[idx] = pba;
+    ftl->l2p_valid[idx] = 1;
     return AISSD_OK;
 }
 
@@ -82,9 +114,13 @@ uint16_t aissd_ftl_resolve_region(aissd_ftl_t *ftl, const aissd_io_desc_t *desc)
     if (!ftl || !desc) {
         return 0;
     }
-    if (ftl->qos && desc->ruh != 0) {
-        region = aissd_qos_fdp_region_for_ruh(ftl->qos, desc->ruh);
-        ftl->stats.placement_resolves++;
+    if (ftl->qos) {
+        region = aissd_qos_fdp_region_for_io(ftl->qos, desc->nsid, desc->ruh);
+        if (region != 0 || desc->ruh != 0 ||
+            (desc->nsid > 0 && desc->nsid < AISSD_FDP_MAX_NS &&
+             ftl->qos->ns_home[desc->nsid].valid)) {
+            ftl->stats.placement_resolves++;
+        }
     }
     return region;
 }
@@ -107,14 +143,14 @@ static uint64_t place_write_pba(aissd_ftl_t *ftl, aissd_io_desc_t *desc)
     uint64_t pba;
 
     region = aissd_ftl_resolve_region(ftl, desc);
-    if (ftl->qos && ftl->qos->regions[region].valid) {
+    if (ftl->qos && region != 0 && ftl->qos->regions[region].valid) {
         pba = aissd_qos_fdp_alloc_pba(ftl->qos, region);
         if (pba != UINT64_MAX) {
             return pba;
         }
     }
-    /* Fallback: identity / existing L2P slot. */
-    pba = aissd_ftl_l2p_lookup(ftl, desc->lba);
+    /* Fallback: identity / existing L2P slot for this NS. */
+    pba = aissd_ftl_l2p_lookup(ftl, desc->nsid, desc->lba);
     if (pba == UINT64_MAX) {
         pba = desc->lba;
     }
@@ -150,15 +186,15 @@ aissd_status_t aissd_ftl_submit(aissd_ftl_t *ftl, aissd_io_desc_t *desc)
         if (rc != 0) {
             return AISSD_ERR_IO;
         }
-        if (aissd_ftl_l2p_update(ftl, desc->lba, pba) != AISSD_OK) {
+        if (aissd_ftl_l2p_update(ftl, desc->nsid, desc->lba, pba) != AISSD_OK) {
             return AISSD_ERR_INVAL;
         }
     } else if (desc->op == AISSD_IO_READ) {
-        pba = aissd_ftl_l2p_lookup(ftl, desc->lba);
+        pba = aissd_ftl_l2p_lookup(ftl, desc->nsid, desc->lba);
         if (pba == UINT64_MAX || pba >= aissd_nand_page_count(ftl->nand)) {
             return AISSD_ERR_INVAL;
         }
-        /* Still resolve RUH for telemetry even on reads. */
+        /* Still resolve RUH/NS for telemetry even on reads. */
         (void)aissd_ftl_resolve_region(ftl, desc);
         rc = aissd_nand_read_page(ftl->nand, pba, desc->buf, page_size);
         if (rc != 0) {
