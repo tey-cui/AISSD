@@ -20,8 +20,9 @@ include/iodirect/   Protocol, Store/Portal API, gpu_queue + gpu_sim
 common/             Framing, Unix/TCP, clocks, SlabStore
 server/             iodirectd — Unix/TCP slab server
 client/             Store, Portal, GpuIoRuntime (+ CUDA optional)
-examples/           smoke_demo, bench_latency, gpu_sim_demo, bench_gpu_sim
-tests/              protocol + gpu_sim smoke tests
+engine/             vLLM-like paged KV + KvIoConnector → gpu_sim LocalSlab
+examples/           smoke_demo, gpu_sim_demo, windows_demo, engine_demo, …
+tests/              protocol + gpu_sim + engine smoke tests
 ```
 
 ## Build (Linux)
@@ -87,6 +88,17 @@ device cq_poll / wait_cq
 
 Without CUDA, the **CPU device emulator** uses the same `sq_enqueue` / `sq_submit` / `cq_poll` APIs as optional CUDA kernels. LocalSlab uses **inline drain** (submitter completes CQ) for low demo latency.
 
+## vLLM-like engine demo (paged KV ↔ gpu_sim)
+
+Stub scheduler + paged KV block table. Prefill **stores** KV pages and decode **loads** them through `KvIoConnector` → **gpu_sim QueuePair / LocalSlab** (not Portal). Compute is a fake-logits placeholder (no weights).
+
+```bash
+./build/examples/engine_demo --prompt-len 24 --max-new 4
+./build/tests/test_engine
+```
+
+Details: [`engine/README.md`](engine/README.md).
+
 ## Emulated vs hardware-real
 
 | Path | Status |
@@ -96,6 +108,7 @@ Without CUDA, the **CPU device emulator** uses the same `sq_enqueue` / `sq_submi
 | SQE / coalesced fake doorbell / CQ + phase+CID | **Simulated** BaM/Tutti-like control plane |
 | LocalSlab in-process backend | **Simulated** data plane (no socket, still not NVMe) |
 | CPU device emulator / CUDA submit kernels | **Simulated** device threads |
+| Engine paged KV + stub prefill/decode | **Demo** (fake logits; IO via LocalSlab) |
 | snvme / PCIe BAR doorbell / P2P DMA | **Not implemented** |
 
 ## Protocol

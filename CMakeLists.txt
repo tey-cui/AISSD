@@ -39,6 +39,7 @@ target_include_directories(iodirect_proto INTERFACE
 add_subdirectory(common)
 add_subdirectory(server)
 add_subdirectory(client)
+add_subdirectory(engine)
 
 if(IODIRECT_BUILD_EXAMPLES)
   add_subdirectory(examples)
@@ -50,3 +51,4 @@ if(IODIRECT_BUILD_TESTS)
 endif()
 
 install(DIRECTORY include/iodirect DESTINATION include)
+install(DIRECTORY engine/include/iodirect DESTINATION include)
