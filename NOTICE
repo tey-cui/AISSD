@@ -1,0 +1,13 @@
+IO Direct Prototype
+Copyright 2026 IO Direct / AISSD contributors
+
+This product is original work for Project IO Direct.
+
+Design inspirations (ideas only; no wholesale code copy):
+  - NVIDIA scada-client (Apache-2.0): WQE-style get/put/alloc/free,
+    store/slab/portal shape, ADSC-like software cache concept.
+    https://github.com/NVIDIA/scada-client
+  - xPU-IO/Tutti (Apache-2.0): GPU-centric batched submit, register-once
+    metadata, host O(1) hand-off at batch boundaries.
+    https://github.com/xPU-IO/Tutti
+  - BaM (Big Accelerator Memory): GPU-initiated storage control lineage.

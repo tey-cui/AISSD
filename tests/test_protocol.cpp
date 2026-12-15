@@ -1,0 +1,100 @@
+#include "iodirect/error.hpp"
+#include "iodirect/portal.hpp"
+#include "iodirect/protocol.hpp"
+#include "iodirect/store.hpp"
+#include "net.hpp"
+#include "session.hpp"
+#include "slab_store.hpp"
+
+#include <sys/select.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+void expect(bool cond, const char* msg) {
+  if (!cond) {
+    std::cerr << "FAIL: " << msg << "\n";
+    ++failures;
+  }
+}
+
+}  // namespace
+
+int main() {
+  const std::string sock = "/tmp/iodirect-test-" +
+                           std::to_string(
+                               std::chrono::steady_clock::now().time_since_epoch().count()) +
+                           ".sock";
+
+  iodirect::SlabStore store(64ull << 20);
+  int listen_fd = iodirect::listen_unix(sock);
+  std::atomic<bool> done{false};
+  std::thread server([&] {
+    while (!done.load()) {
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(listen_fd, &rfds);
+      timeval tv{0, 100000};
+      if (::select(listen_fd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+      try {
+        auto conn = iodirect::accept_conn(listen_fd);
+        iodirect::serve_session(std::move(conn), store);
+      } catch (...) {
+      }
+    }
+  });
+
+  try {
+    auto client = iodirect::Store::connect_unix(sock);
+    auto slab = client.alloc(256, 32);
+    expect(slab.valid(), "alloc valid");
+
+    std::vector<uint8_t> in(32, 0), out(32, 0);
+    for (int i = 0; i < 32; ++i) in[i] = static_cast<uint8_t>(i + 1);
+    client.put(slab, 3, 1, in.data());
+    client.get(slab, 3, 1, out.data());
+    expect(out == in, "get/put roundtrip");
+
+    iodirect::Portal portal(client, 8, 8);
+    in[0] = 0x42;
+    portal.store(slab, 10, in.data());
+    portal.sync();
+    portal.invalidate();
+    portal.load(slab, 10, out.data());
+    expect(out[0] == 0x42, "portal persist");
+
+    // Warm line: second load should hit
+    portal.reset_stats();
+    portal.load(slab, 10, out.data());
+    portal.load(slab, 11, out.data());
+    expect(portal.stats().hits >= 1, "portal hit");
+
+    client.free(slab);
+    expect(true, "free ok");
+  } catch (const std::exception& e) {
+    std::cerr << "exception: " << e.what() << "\n";
+    ++failures;
+  }
+
+  done.store(true);
+  server.join();
+  ::close(listen_fd);
+  ::unlink(sock.c_str());
+
+  if (failures == 0) {
+    std::cout << "test_protocol OK\n";
+    return 0;
+  }
+  std::cerr << failures << " failure(s)\n";
+  return 1;
+}

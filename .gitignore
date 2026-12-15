@@ -1,0 +1,11 @@
+build/
+cmake-build-*/
+compile_commands.json
+*.o
+*.a
+*.so
+*.sock
+.cache/
+.vscode/
+.idea/
+*.user
