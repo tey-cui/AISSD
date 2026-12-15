@@ -1,5 +1,4 @@
 add_library(iodirect_server_lib STATIC
-  slab_store.cpp
   session.cpp
 )
 target_include_directories(iodirect_server_lib PUBLIC

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,6 +27,52 @@ void expect(bool c, const char* m) {
 }  // namespace
 
 int main() {
+  // --- Local in-process path (no server) ---
+  try {
+    auto local = std::make_unique<iodirect::gpu_sim::LocalSlabIoBackend>();
+    auto* local_raw = local.get();
+    iodirect::gpu_sim::GpuIoRuntime rt(std::move(local), 64);
+    auto slab = local_raw->alloc(128, 32);
+    rt.start();
+
+    std::vector<uint8_t> in(32, 0x44), out(32, 0);
+    rt.device_put(slab, 2, 1, in.data());
+    rt.wait_cq(1);
+    rt.device_get(slab, 2, 1, out.data());
+    rt.wait_cq(1);
+    expect(out[0] == 0x44, "local sim roundtrip");
+
+    expect(sizeof(iodirect::gpu_sim::Sqe) == 64, "sqe 64B");
+    expect(sizeof(iodirect::gpu_sim::Cqe) == 16, "cqe 16B");
+
+    // Manual enqueue + coalesced submit
+    iodirect::gpu_sim::Sqe sqe{};
+    sqe.opcode = static_cast<uint32_t>(iodirect::gpu_sim::SqOpcode::Put);
+    sqe.slab_id = slab.slab_id;
+    sqe.offset_elems = 4;
+    sqe.n_elems = 1;
+    sqe.elem_size = 32;
+    in[0] = 0x77;
+    sqe.buf_iova =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(in.data()));
+    expect(iodirect::gpu_sim::sq_enqueue(rt.queue(), sqe, nullptr), "enqueue");
+    expect(iodirect::gpu_sim::sq_submit(rt.queue()) >
+               0,
+           "sq_submit advanced");
+    rt.wait_cq(1);
+    rt.device_get(slab, 4, 1, out.data());
+    rt.wait_cq(1);
+    expect(out[0] == 0x77, "manual coalesce path");
+    expect(rt.stats().cqes_completed >= 3, "stats cqes");
+
+    local_raw->free(slab);
+    rt.stop();
+  } catch (const std::exception& e) {
+    std::cerr << "local exception: " << e.what() << "\n";
+    ++failures;
+  }
+
+  // --- Store RPC path ---
   const std::string sock =
       "/tmp/iodirect-gpusim-" +
       std::to_string(
@@ -55,42 +102,15 @@ int main() {
     auto slab = client.alloc(128, 32);
     iodirect::gpu_sim::GpuIoRuntime rt(client, 64);
     rt.start();
-
-    std::vector<uint8_t> in(32, 0x44), out(32, 0);
-    rt.device_put(slab, 2, 1, in.data(),
-                 iodirect::gpu_sim::DeviceBackend::CpuEmulator);
+    std::vector<uint8_t> in(32, 0x55), out(32, 0);
+    rt.device_put(slab, 1, 1, in.data());
     rt.wait_cq(1);
-    client.get(slab, 2, 1, out.data());
-    expect(out[0] == 0x44, "sim put visible");
-
-    client.put(slab, 3, 1, in.data());
-    out.assign(32, 0);
-    rt.device_get(slab, 3, 1, out.data(),
-                 iodirect::gpu_sim::DeviceBackend::CpuEmulator);
-    rt.wait_cq(1);
-    expect(out[0] == 0x44, "sim get");
-
-    // Direct queue API: enqueue + doorbell + poll
-    iodirect::gpu_sim::Sqe sqe{};
-    sqe.opcode = static_cast<uint32_t>(iodirect::gpu_sim::SqOpcode::Put);
-    sqe.slab_id = slab.slab_id;
-    sqe.offset_elems = 4;
-    sqe.n_elems = 1;
-    sqe.elem_size = 32;
-    in[0] = 0x77;
-    sqe.buf_iova =
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(in.data()));
-    expect(iodirect::gpu_sim::sq_enqueue(rt.queue(), sqe, nullptr), "enqueue");
-    iodirect::gpu_sim::ring_doorbell(rt.queue());
-    rt.wait_cq(1);
-    client.get(slab, 4, 1, out.data());
-    expect(out[0] == 0x77, "manual doorbell path");
-
-    expect(rt.stats().cqes_completed >= 3, "stats cqes");
+    client.get(slab, 1, 1, out.data());
+    expect(out[0] == 0x55, "store-rpc sim put");
     client.free(slab);
     rt.stop();
   } catch (const std::exception& e) {
-    std::cerr << "exception: " << e.what() << "\n";
+    std::cerr << "rpc exception: " << e.what() << "\n";
     ++failures;
   }
 

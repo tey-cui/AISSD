@@ -19,10 +19,10 @@ __global__ void submit_batch_kernel(QueuePair* qp, const Sqe* sqes, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   (void)sq_enqueue(qp, sqes[i], nullptr);
-  // Last thread rings doorbell once for the batch.
+  // Last thread performs one coalesced sq_submit for the batch.
   if (i == n - 1) {
     __threadfence_system();
-    ring_doorbell(qp);
+    (void)sq_submit(qp);
   }
 }
 

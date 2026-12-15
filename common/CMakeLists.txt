@@ -1,6 +1,7 @@
 add_library(iodirect_common STATIC
   net.cpp
   time.cpp
+  slab_store.cpp
 )
 target_include_directories(iodirect_common PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}

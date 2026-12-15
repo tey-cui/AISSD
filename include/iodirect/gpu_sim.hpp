@@ -1,9 +1,10 @@
 #pragma once
 
-// Host runtime for the simulated Tutti-like GPU IO path.
-// SIMULATED control plane: device/emulator writes SQEs, rings a fake doorbell;
-// a host simulator drains SQ → performs Store get/put → posts CQEs.
-// HARDWARE-REAL pieces reused: existing iodirect Store ↔ Unix/TCP server.
+// Host runtime for the simulated Tutti/BaM-like GPU IO path.
+// SIMULATED control plane: sq_enqueue → sq_submit (coalesced doorbell) → cq_poll.
+// Data plane options:
+//   - StoreBackend: existing Store ↔ Unix/TCP iodirectd  (real IPC, remote-ish)
+//   - LocalSlabBackend: in-process SlabStore             (sim hot path, no socket)
 
 #include "iodirect/gpu_queue.hpp"
 #include "iodirect/store.hpp"
@@ -18,11 +19,19 @@
 #include <vector>
 
 namespace iodirect {
+
+class SlabStore;  // common/slab_store.hpp
+
 namespace gpu_sim {
 
 enum class DeviceBackend {
-  CpuEmulator,  // CPU "device threads" using the same queue APIs
-  Cuda,         // CUDA kernels when IODIRECT_HAS_CUDA; else falls back
+  CpuEmulator,
+  Cuda,
+};
+
+enum class IoBackendKind {
+  StoreRpc,   // via Store client (Unix/TCP)
+  LocalSlab,  // in-process slabs (bypass socket)
 };
 
 inline const char* device_backend_name(DeviceBackend b) {
@@ -36,24 +45,73 @@ inline const char* device_backend_name(DeviceBackend b) {
   }
 }
 
+inline const char* io_backend_name(IoBackendKind k) {
+  switch (k) {
+    case IoBackendKind::StoreRpc:
+      return "store-rpc (Unix/TCP iodirectd)";
+    case IoBackendKind::LocalSlab:
+      return "local-slab (in-process; SIMULATED data plane)";
+    default:
+      return "unknown";
+  }
+}
+
 inline const char* simulation_disclaimer() {
-  return "SIMULATED: fake doorbell + host-memory SQ/CQ; not snvme/PCIe/P2P NVMe";
+  return "SIMULATED: fake coalesced doorbell + host SQ/CQ; not snvme/PCIe/P2P NVMe";
 }
 
 struct RuntimeStats {
   uint64_t sqes_submitted = 0;
   uint64_t cqes_completed = 0;
   uint64_t bytes_moved = 0;
-  uint64_t doorbell_rings = 0;
+  uint64_t doorbell_rings = 0;   // sq_submit calls from device_submit
+  uint64_t coalesce_rings = 0;   // successful doorbell advances inside sq_submit
   uint64_t drain_batches = 0;
 };
 
-// Owns queue memory, runs the SQ→IO→CQ simulator, and launches device-side
-// submit (CPU emulator and/or CUDA).
+class IoBackend {
+ public:
+  virtual ~IoBackend() = default;
+  virtual CqStatus execute(const Sqe& sqe) = 0;
+  virtual IoBackendKind kind() const = 0;
+};
+
+class StoreIoBackend final : public IoBackend {
+ public:
+  explicit StoreIoBackend(Store& store) : store_(store) {}
+  CqStatus execute(const Sqe& sqe) override;
+  IoBackendKind kind() const override { return IoBackendKind::StoreRpc; }
+
+ private:
+  Store& store_;
+};
+
+class LocalSlabIoBackend final : public IoBackend {
+ public:
+  explicit LocalSlabIoBackend(uint64_t max_bytes = 256ull << 20);
+  ~LocalSlabIoBackend() override;
+
+  SlabHandle alloc(uint64_t n_elems, uint32_t elem_size);
+  void free(const SlabHandle& slab);
+
+  CqStatus execute(const Sqe& sqe) override;
+  IoBackendKind kind() const override { return IoBackendKind::LocalSlab; }
+  SlabStore& slab_store();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 class GpuIoRuntime {
  public:
-  // Depth must be power-of-two friendly but any >0 works (uses %).
+  // Store-backed (remote IPC) constructor.
   explicit GpuIoRuntime(Store& store, uint32_t queue_depth = kDefaultQueueDepth);
+
+  // Local in-process slab constructor (no server required).
+  explicit GpuIoRuntime(std::unique_ptr<LocalSlabIoBackend> local,
+                        uint32_t queue_depth = kDefaultQueueDepth);
+
   ~GpuIoRuntime();
 
   GpuIoRuntime(const GpuIoRuntime&) = delete;
@@ -61,18 +119,18 @@ class GpuIoRuntime {
 
   QueuePair* queue() { return &qp_; }
   const QueuePair* queue() const { return &qp_; }
+  IoBackendKind io_backend() const { return backend_->kind(); }
 
-  // Kick simulator thread (idempotent).
+  // When using LocalSlabIoBackend, allocate slabs here.
+  LocalSlabIoBackend* local_backend();
+
   void start();
   void stop();
 
-  // Device-side initiate: enqueue SQEs then ring doorbell once (Tutti batch).
-  // Uses CPU emulator always; if prefer_cuda and CUDA built/available, also
-  // exercises the CUDA submit kernel (same queue).
+  // Enqueue SQEs then one sq_submit (coalesced doorbell).
   void device_submit(const Sqe* sqes, size_t count,
                      DeviceBackend backend = DeviceBackend::CpuEmulator);
 
-  // Convenience: build Get/Put SQEs against a slab + host buffers.
   void device_get(const SlabHandle& slab, uint64_t offset_elems,
                   uint64_t n_elems, void* host_buf,
                   DeviceBackend backend = DeviceBackend::CpuEmulator);
@@ -80,11 +138,8 @@ class GpuIoRuntime {
                   uint64_t n_elems, const void* host_buf,
                   DeviceBackend backend = DeviceBackend::CpuEmulator);
 
-  // Wait until at least `n` new CQEs have been observed since call, or all
-  // currently outstanding complete. Returns completions collected.
-  uint32_t wait_cq(uint32_t min_completions, uint64_t timeout_ns = 5'000'000'000ull);
-
-  // Drain remaining CQ without waiting for new work.
+  uint32_t wait_cq(uint32_t min_completions,
+                   uint64_t timeout_ns = 5'000'000'000ull);
   uint32_t poll_cq_available(std::vector<Cqe>* out = nullptr);
 
   const RuntimeStats& stats() const { return stats_; }
@@ -94,14 +149,17 @@ class GpuIoRuntime {
   static bool cuda_kernels_available();
 
  private:
+  explicit GpuIoRuntime(std::unique_ptr<IoBackend> backend, uint32_t depth);
+  void init_queues(uint32_t depth);
   void simulator_main();
   uint32_t drain_once();
-  CqStatus execute_sqe(const Sqe& sqe);
 
-  Store& store_;
-  uint32_t depth_;
+  std::unique_ptr<IoBackend> backend_;
+  LocalSlabIoBackend* local_ptr_ = nullptr;
+  uint32_t depth_ = 0;
   std::vector<Sqe> sq_mem_;
   std::vector<Cqe> cq_mem_;
+  std::vector<uint32_t> ready_mem_;
   QueuePair qp_{};
 
   std::atomic<bool> run_{false};

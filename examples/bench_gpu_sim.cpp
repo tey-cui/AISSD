@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -40,6 +41,7 @@ int main(int argc, char** argv) {
   uint16_t port = 0;
   int iters = 500;
   uint32_t elem_size = 512;
+  bool use_local = false;
   auto backend = iodirect::gpu_sim::DeviceBackend::CpuEmulator;
 
   for (int i = 1; i < argc; ++i) {
@@ -55,47 +57,63 @@ int main(int argc, char** argv) {
       iters = std::stoi(argv[++i]);
     } else if (a == "--elem-size" && i + 1 < argc) {
       elem_size = static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (a == "--local") {
+      use_local = true;
     } else if (a == "--cuda") {
       backend = iodirect::gpu_sim::DeviceBackend::Cuda;
     }
   }
 
   try {
-    auto store = host.empty() ? iodirect::Store::connect_unix(path)
-                              : iodirect::Store::connect_tcp(host, port);
-    auto slab = store.alloc(4096, elem_size);
-    std::vector<uint8_t> buf(elem_size, 0x3c);
+    std::unique_ptr<iodirect::Store> store_holder;
+    std::unique_ptr<iodirect::gpu_sim::GpuIoRuntime> runtime;
+    iodirect::SlabHandle slab{};
 
-    iodirect::gpu_sim::GpuIoRuntime runtime(store);
-    runtime.start();
+    if (use_local) {
+      auto local = std::make_unique<iodirect::gpu_sim::LocalSlabIoBackend>();
+      auto* local_raw = local.get();
+      runtime =
+          std::make_unique<iodirect::gpu_sim::GpuIoRuntime>(std::move(local));
+      slab = local_raw->alloc(4096, elem_size);
+    } else {
+      store_holder = std::make_unique<iodirect::Store>(
+          host.empty() ? iodirect::Store::connect_unix(path)
+                       : iodirect::Store::connect_tcp(host, port));
+      runtime =
+          std::make_unique<iodirect::gpu_sim::GpuIoRuntime>(*store_holder);
+      slab = store_holder->alloc(4096, elem_size);
+    }
+
+    std::vector<uint8_t> buf(elem_size, 0x3c);
+    runtime->start();
     backend = iodirect::gpu_sim::GpuIoRuntime::resolve_backend(backend);
 
     std::cout << iodirect::gpu_sim::simulation_disclaimer() << "\n";
-    std::cout << "backend=" << iodirect::gpu_sim::device_backend_name(backend)
-              << " transport=" << (host.empty() ? "unix" : "tcp")
+    std::cout << "io_backend="
+              << iodirect::gpu_sim::io_backend_name(runtime->io_backend())
+              << " device=" << iodirect::gpu_sim::device_backend_name(backend)
               << " elem_size=" << elem_size << " iters=" << iters << "\n";
 
-    // Warmup
     for (int i = 0; i < 32; ++i) {
-      runtime.device_put(slab, 0, 1, buf.data(), backend);
-      runtime.wait_cq(1);
+      runtime->device_put(slab, 0, 1, buf.data(), backend);
+      runtime->wait_cq(1);
     }
 
     std::vector<uint64_t> submit_to_cq;
     std::vector<uint64_t> batch8_to_cq;
     submit_to_cq.reserve(iters);
-    batch8_to_cq.reserve(iters / 8 + 1);
 
     for (int i = 0; i < iters; ++i) {
       const uint64_t t0 = iodirect::mono_ns();
-      runtime.device_put(slab, static_cast<uint64_t>(i % 1024), 1, buf.data(),
-                        backend);
-      runtime.wait_cq(1);
+      runtime->device_put(slab, static_cast<uint64_t>(i % 1024), 1, buf.data(),
+                         backend);
+      runtime->wait_cq(1);
       submit_to_cq.push_back(iodirect::mono_ns() - t0);
     }
 
     std::vector<iodirect::gpu_sim::Sqe> batch(8);
-    std::vector<std::vector<uint8_t>> bufs(8, std::vector<uint8_t>(elem_size, 0x11));
+    std::vector<std::vector<uint8_t>> bufs(8,
+                                           std::vector<uint8_t>(elem_size, 0x11));
     for (int r = 0; r < iters / 8; ++r) {
       for (size_t i = 0; i < batch.size(); ++i) {
         batch[i].opcode =
@@ -108,20 +126,25 @@ int main(int argc, char** argv) {
             reinterpret_cast<uintptr_t>(bufs[i].data()));
       }
       const uint64_t t0 = iodirect::mono_ns();
-      runtime.device_submit(batch.data(), batch.size(), backend);
-      runtime.wait_cq(static_cast<uint32_t>(batch.size()));
+      runtime->device_submit(batch.data(), batch.size(), backend);
+      runtime->wait_cq(static_cast<uint32_t>(batch.size()));
       batch8_to_cq.push_back(iodirect::mono_ns() - t0);
     }
 
     report("device_put+wait_cq", submit_to_cq);
     report("batch8_submit+cq", batch8_to_cq);
-    const auto& st = runtime.stats();
+    const auto& st = runtime->stats();
     std::cout << "totals sqes=" << st.sqes_submitted
               << " cqes=" << st.cqes_completed
-              << " doorbells=" << st.doorbell_rings << "\n";
+              << " submit_calls=" << st.doorbell_rings
+              << " coalesce_rings=" << st.coalesce_rings << "\n";
 
-    store.free(slab);
-    runtime.stop();
+    if (use_local) {
+      runtime->local_backend()->free(slab);
+    } else {
+      store_holder->free(slab);
+    }
+    runtime->stop();
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "bench_gpu_sim failed: " << e.what() << "\n";

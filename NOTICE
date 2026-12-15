@@ -11,4 +11,8 @@ Design inspirations (ideas only; no wholesale code copy):
     metadata, host O(1) hand-off at batch boundaries; SQE write → doorbell →
     CQ poll control-plane shape (this repo simulates that path without snvme).
     https://github.com/xPU-IO/Tutti
-  - BaM (Big Accelerator Memory): GPU-initiated storage control lineage.
+  - BaM / ZaidQureshi/bam (ASPLOS'23): sq_enqueue / sq_submit / cq_poll
+    primitives, coalesced doorbell amortization, 64B/16B queue entry shapes,
+    phase+CID completion matching (simulated here; no BAR/P2P).
+    https://github.com/ZaidQureshi/bam
+  - GeminiFS (FAST'25): GPU companion FS lineage cited via Tutti (ideas only).

@@ -1,11 +1,11 @@
 #include "iodirect/gpu_sim.hpp"
 
 #include "iodirect/error.hpp"
+#include "slab_store.hpp"
 #include "time.hpp"
 
 #include <chrono>
 #include <cstring>
-#include <stdexcept>
 #include <thread>
 
 #if IODIRECT_HAS_CUDA
@@ -22,29 +22,121 @@ namespace gpu_sim {
 namespace {
 
 void cpu_device_submit_batch(QueuePair* qp, const Sqe* sqes, size_t count) {
-  // Emulated device threads: each SQE is one "thread" of work; one doorbell
-  // ring for the whole batch (Tutti-like O(1) host hand-off at batch edge).
   for (size_t i = 0; i < count; ++i) {
     if (!sq_enqueue(qp, sqes[i], nullptr)) {
       throw Error(Status::IoError, "cpu device sq_enqueue failed");
     }
   }
-  ring_doorbell(qp);
+  // One coalesced submit for the batch (BaM doorbell amortization).
+  (void)sq_submit(qp);
 }
 
 }  // namespace
 
-GpuIoRuntime::GpuIoRuntime(Store& store, uint32_t queue_depth)
-    : store_(store), depth_(queue_depth == 0 ? kDefaultQueueDepth : queue_depth) {
+CqStatus StoreIoBackend::execute(const Sqe& sqe) {
+  if (sqe.n_elems == 0 || sqe.elem_size == 0 || sqe.buf_iova == 0) {
+    return CqStatus::Invalid;
+  }
+  SlabHandle slab;
+  slab.slab_id = sqe.slab_id;
+  slab.elem_size = sqe.elem_size;
+  slab.n_elems = 0;
+  auto* buf = reinterpret_cast<void*>(static_cast<uintptr_t>(sqe.buf_iova));
+  try {
+    if (static_cast<SqOpcode>(sqe.opcode) == SqOpcode::Get) {
+      store_.get(slab, sqe.offset_elems, sqe.n_elems, buf);
+    } else if (static_cast<SqOpcode>(sqe.opcode) == SqOpcode::Put) {
+      store_.put(slab, sqe.offset_elems, sqe.n_elems, buf);
+    } else {
+      return CqStatus::Invalid;
+    }
+  } catch (...) {
+    return CqStatus::IoError;
+  }
+  return CqStatus::Ok;
+}
+
+struct LocalSlabIoBackend::Impl {
+  SlabStore store;
+  explicit Impl(uint64_t max_bytes) : store(max_bytes) {}
+};
+
+LocalSlabIoBackend::LocalSlabIoBackend(uint64_t max_bytes)
+    : impl_(std::make_unique<Impl>(max_bytes)) {}
+
+LocalSlabIoBackend::~LocalSlabIoBackend() = default;
+
+SlabStore& LocalSlabIoBackend::slab_store() { return impl_->store; }
+
+SlabHandle LocalSlabIoBackend::alloc(uint64_t n_elems, uint32_t elem_size) {
+  const uint64_t id = impl_->store.alloc(n_elems, elem_size);
+  if (id == 0) throw Error(Status::OutOfSpace, "local slab alloc");
+  SlabHandle h;
+  h.slab_id = id;
+  h.n_elems = n_elems;
+  h.elem_size = elem_size;
+  return h;
+}
+
+void LocalSlabIoBackend::free(const SlabHandle& slab) {
+  if (!impl_->store.free(slab.slab_id)) {
+    throw Error(Status::NotFound, "local slab free");
+  }
+}
+
+CqStatus LocalSlabIoBackend::execute(const Sqe& sqe) {
+  if (sqe.n_elems == 0 || sqe.elem_size == 0 || sqe.buf_iova == 0) {
+    return CqStatus::Invalid;
+  }
+  auto* buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(sqe.buf_iova));
+  if (static_cast<SqOpcode>(sqe.opcode) == SqOpcode::Get) {
+    return impl_->store.read(sqe.slab_id, sqe.offset_elems, sqe.n_elems,
+                             sqe.elem_size, buf)
+               ? CqStatus::Ok
+               : CqStatus::Invalid;
+  }
+  if (static_cast<SqOpcode>(sqe.opcode) == SqOpcode::Put) {
+    return impl_->store.write(sqe.slab_id, sqe.offset_elems, sqe.n_elems,
+                              sqe.elem_size, buf)
+               ? CqStatus::Ok
+               : CqStatus::Invalid;
+  }
+  return CqStatus::Invalid;
+}
+
+void GpuIoRuntime::init_queues(uint32_t depth) {
+  depth_ = depth == 0 ? kDefaultQueueDepth : depth;
   sq_mem_.assign(depth_, Sqe{});
   cq_mem_.assign(depth_, Cqe{});
+  ready_mem_.assign(depth_, 0);
+  qp_ = {};
   qp_.sq = sq_mem_.data();
   qp_.cq = cq_mem_.data();
+  qp_.ready = ready_mem_.data();
   qp_.depth = depth_;
   qp_.cq_phase = 1;
+  qp_.expected_phase = 1;
+}
+
+GpuIoRuntime::GpuIoRuntime(std::unique_ptr<IoBackend> backend, uint32_t depth)
+    : backend_(std::move(backend)) {
+  init_queues(depth);
+}
+
+GpuIoRuntime::GpuIoRuntime(Store& store, uint32_t queue_depth)
+    : GpuIoRuntime(std::unique_ptr<IoBackend>(new StoreIoBackend(store)),
+                   queue_depth) {}
+
+GpuIoRuntime::GpuIoRuntime(std::unique_ptr<LocalSlabIoBackend> local,
+                           uint32_t queue_depth)
+    : local_ptr_(local.get()) {
+  backend_ = std::move(local);
+  init_queues(queue_depth);
 }
 
 GpuIoRuntime::~GpuIoRuntime() { stop(); }
+
+LocalSlabIoBackend* GpuIoRuntime::local_backend() { return local_ptr_; }
 
 void GpuIoRuntime::start() {
   bool expected = false;
@@ -53,12 +145,7 @@ void GpuIoRuntime::start() {
 }
 
 void GpuIoRuntime::stop() {
-  if (!run_.exchange(false)) {
-    if (sim_thread_.joinable()) {
-      // already stopped
-    }
-    return;
-  }
+  if (!run_.exchange(false)) return;
   wake_cv_.notify_all();
   if (sim_thread_.joinable()) sim_thread_.join();
 }
@@ -83,39 +170,17 @@ DeviceBackend GpuIoRuntime::resolve_backend(DeviceBackend requested) {
   return requested;
 }
 
-CqStatus GpuIoRuntime::execute_sqe(const Sqe& sqe) {
-  if (sqe.n_elems == 0 || sqe.elem_size == 0 || sqe.buf_iova == 0) {
-    return CqStatus::Invalid;
-  }
-  SlabHandle slab;
-  slab.slab_id = sqe.slab_id;
-  slab.elem_size = sqe.elem_size;
-  slab.n_elems = 0;
-  auto* buf = reinterpret_cast<void*>(static_cast<uintptr_t>(sqe.buf_iova));
-  try {
-    if (static_cast<SqOpcode>(sqe.opcode) == SqOpcode::Get) {
-      store_.get(slab, sqe.offset_elems, sqe.n_elems, buf);
-    } else if (static_cast<SqOpcode>(sqe.opcode) == SqOpcode::Put) {
-      store_.put(slab, sqe.offset_elems, sqe.n_elems, buf);
-    } else {
-      return CqStatus::Invalid;
-    }
-  } catch (...) {
-    return CqStatus::IoError;
-  }
-  return CqStatus::Ok;
-}
-
 uint32_t GpuIoRuntime::drain_once() {
   const uint32_t published = atomic_load_u32(&qp_.doorbell);
   uint32_t head = atomic_load_u32(&qp_.sq_head);
   uint32_t n = 0;
   uint64_t bytes = 0;
+  const uint32_t old_head = head;
 
   while (head != published) {
     const uint32_t idx = head % qp_.depth;
     const Sqe sqe = qp_.sq[idx];
-    const CqStatus st = execute_sqe(sqe);
+    const CqStatus st = backend_->execute(sqe);
 
     const uint32_t ctail = atomic_load_u32(&qp_.cq_tail);
     const uint32_t cidx = ctail % qp_.depth;
@@ -124,7 +189,13 @@ uint32_t GpuIoRuntime::drain_once() {
     cqe.status = static_cast<uint32_t>(st);
     cqe.phase = atomic_load_u32(&qp_.cq_phase);
     qp_.cq[cidx] = cqe;
-    atomic_store_u32(&qp_.cq_tail, ctail + 1);
+    const uint32_t new_ctail = ctail + 1;
+    atomic_store_u32(&qp_.cq_tail, new_ctail);
+    // Flip producer phase when CQ wraps (pairs with device expected_phase).
+    if (new_ctail % qp_.depth == 0) {
+      const uint32_t ph = atomic_load_u32(&qp_.cq_phase);
+      atomic_store_u32(&qp_.cq_phase, ph ^ 1u);
+    }
     (void)atomic_fetch_add_u32(&qp_.completed, 1);
 
     bytes += sqe.n_elems * static_cast<uint64_t>(sqe.elem_size);
@@ -132,11 +203,13 @@ uint32_t GpuIoRuntime::drain_once() {
     ++n;
   }
   if (n > 0) {
+    sq_clear_ready(&qp_, old_head, head);
     atomic_store_u32(&qp_.sq_head, head);
     std::lock_guard<std::mutex> lock(stats_mu_);
     stats_.cqes_completed += n;
     stats_.bytes_moved += bytes;
     stats_.drain_batches += 1;
+    stats_.coalesce_rings = qp_.coalesce_rings;
   }
   return n;
 }
@@ -146,13 +219,12 @@ void GpuIoRuntime::simulator_main() {
     const uint32_t drained = drain_once();
     if (drained == 0) {
       std::unique_lock<std::mutex> lock(wake_mu_);
-      wake_cv_.wait_for(lock, std::chrono::microseconds(50), [this] {
+      wake_cv_.wait_for(lock, std::chrono::microseconds(5), [this] {
         return !run_.load(std::memory_order_acquire) ||
                atomic_load_u32(&qp_.doorbell) != atomic_load_u32(&qp_.sq_head);
       });
     }
   }
-  // Final drain on shutdown.
   drain_once();
 }
 
@@ -224,14 +296,16 @@ uint32_t GpuIoRuntime::wait_cq(uint32_t min_completions, uint64_t timeout_ns) {
   uint32_t got = 0;
   std::vector<Cqe> sink;
   while (got < min_completions) {
-    got += poll_cq_available(&sink);
+    // BaM-like busy poll first (amortize simulator wake), then short sleep.
+    for (int spin = 0; spin < 256 && got < min_completions; ++spin) {
+      wake_cv_.notify_all();
+      got += poll_cq_available(&sink);
+    }
     if (got >= min_completions) break;
-    // Nudge simulator in case doorbell raced.
-    wake_cv_.notify_all();
     if (mono_ns() - t0 > timeout_ns) {
       throw Error(Status::IoError, "wait_cq timeout");
     }
-    std::this_thread::sleep_for(std::chrono::microseconds(10));
+    std::this_thread::sleep_for(std::chrono::microseconds(1));
   }
   return got;
 }
