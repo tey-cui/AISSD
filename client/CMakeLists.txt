@@ -1,17 +1,18 @@
 set(IODIRECT_CLIENT_SOURCES
   store.cpp
   portal.cpp
+  gpu_sim.cpp
 )
 
 if(IODIRECT_HAS_CUDA)
-  list(APPEND IODIRECT_CLIENT_SOURCES portal_cuda.cu)
+  list(APPEND IODIRECT_CLIENT_SOURCES portal_cuda.cu gpu_sim_cuda.cu)
 endif()
 
 add_library(iodirect_client STATIC ${IODIRECT_CLIENT_SOURCES})
 target_include_directories(iodirect_client PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(iodirect_client PUBLIC iodirect_common)
+target_link_libraries(iodirect_client PUBLIC iodirect_common Threads::Threads)
 target_compile_options(iodirect_client PRIVATE -Wall -Wextra -Wpedantic)
 
 if(IODIRECT_HAS_CUDA)

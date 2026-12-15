@@ -8,6 +8,7 @@ Design inspirations (ideas only; no wholesale code copy):
     store/slab/portal shape, ADSC-like software cache concept.
     https://github.com/NVIDIA/scada-client
   - xPU-IO/Tutti (Apache-2.0): GPU-centric batched submit, register-once
-    metadata, host O(1) hand-off at batch boundaries.
+    metadata, host O(1) hand-off at batch boundaries; SQE write → doorbell →
+    CQ poll control-plane shape (this repo simulates that path without snvme).
     https://github.com/xPU-IO/Tutti
   - BaM (Big Accelerator Memory): GPU-initiated storage control lineage.
