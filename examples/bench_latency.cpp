@@ -97,7 +97,17 @@ int main(int argc, char** argv) {
       portal.load(slab, static_cast<uint64_t>((i % 64) * 16), buf.data());
       portal_hit.push_back(iodirect::mono_ns() - t0);
     }
-    portal.sync();
+
+    // Prefetch batch: one RPC for many lines
+    iodirect::Portal portal2(store, 128, 16);
+    std::vector<uint64_t> prefetch_ns;
+    for (int r = 0; r < 20; ++r) {
+      portal2.invalidate();
+      uint64_t t0 = iodirect::mono_ns();
+      portal2.prefetch(slab, 0, 16 * 32);  // 32 lines
+      prefetch_ns.push_back(iodirect::mono_ns() - t0);
+    }
+    portal.sync_batched();
     store.free(slab);
 
     auto report = [](const char* name, std::vector<uint64_t>& v) {
@@ -118,6 +128,7 @@ int main(int argc, char** argv) {
     report("ping", ping_ns);
     report("portal_miss", portal_miss);
     report("portal_hit", portal_hit);
+    report("prefetch32", prefetch_ns);
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "bench failed: " << e.what() << "\n";

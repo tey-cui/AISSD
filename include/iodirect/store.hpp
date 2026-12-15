@@ -43,6 +43,17 @@ class Store {
   void put(const SlabHandle& slab, uint64_t offset_elems, uint64_t n_elems,
            const void* in);
 
+  // v1 batched transfers: one RPC, many contiguous ranges (Tutti-like O(1)
+  // host hand-off at the batch boundary). Dest/src layout is concatenation
+  // of each transfer's bytes in order.
+  struct Transfer {
+    SlabHandle slab;
+    uint64_t offset_elems = 0;
+    uint64_t n_elems = 0;
+  };
+  void get_batch(const Transfer* transfers, size_t count, void* out_concat);
+  void put_batch(const Transfer* transfers, size_t count, const void* in_concat);
+
   // Round-trip latency probe; returns (rtt_ns, server_processing_hint_ns).
   std::pair<uint64_t, uint64_t> ping();
 

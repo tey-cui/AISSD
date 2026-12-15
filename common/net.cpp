@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -147,6 +148,7 @@ Conn connect_tcp(const std::string& host, uint16_t port) {
     throw Error(Status::IoError,
                 std::string("connect_tcp: ") + std::strerror(e));
   }
+  set_tcp_nodelay(fd);
   return Conn(fd);
 }
 
@@ -206,7 +208,13 @@ int listen_tcp(uint16_t port, int backlog) {
 Conn accept_conn(int listen_fd) {
   int fd = ::accept(listen_fd, nullptr, nullptr);
   if (fd < 0) throw_sys("accept");
+  set_tcp_nodelay(fd);
   return Conn(fd);
+}
+
+void set_tcp_nodelay(int fd) {
+  int one = 1;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
 }  // namespace iodirect

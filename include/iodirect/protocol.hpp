@@ -21,6 +21,9 @@ enum class Op : uint32_t {
   Get = 3,
   Put = 4,
   Ping = 5,
+  // v1: Tutti-like batched host hand-off (multiple transfers, one RPC)
+  GetBatch = 6,
+  PutBatch = 7,
 };
 
 enum class Status : uint32_t {
@@ -76,7 +79,14 @@ struct PingPayload {
   uint64_t client_ns = 0;
   uint64_t server_ns = 0;
 };
+
+struct BatchHeader {
+  uint32_t count = 0;
+  uint32_t reserved = 0;
+};
 #pragma pack(pop)
+
+inline constexpr uint32_t kMaxBatchOps = 64;
 
 static_assert(sizeof(MessageHeader) == 32, "MessageHeader size");
 static_assert(sizeof(HandshakePayload) == 40, "HandshakePayload size");
@@ -98,6 +108,10 @@ inline const char* op_name(Op op) {
       return "put";
     case Op::Ping:
       return "ping";
+    case Op::GetBatch:
+      return "get_batch";
+    case Op::PutBatch:
+      return "put_batch";
     default:
       return "unknown";
   }

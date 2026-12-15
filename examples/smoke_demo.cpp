@@ -83,6 +83,19 @@ int main(int argc, char** argv) {
               << (iodirect::cuda_stub::device_available() ? "yes" : "no")
               << "\n";
 
+    // v1 batch + prefetch
+    iodirect::Store::Transfer xf[2] = {{slab, 50, 1}, {slab, 51, 1}};
+    std::vector<uint8_t> bin(kElem * 2, 0x11), bout(kElem * 2, 0);
+    store.put_batch(xf, 2, bin.data());
+    store.get_batch(xf, 2, bout.data());
+    if (bout[0] != 0x11) {
+      std::cerr << "batch mismatch\n";
+      return 1;
+    }
+    portal.invalidate();
+    portal.prefetch(slab, 0, 64);
+    portal.load(slab, 0, got.data());
+
     store.free(slab);
     std::cout << "smoke_demo OK\n";
     return 0;

@@ -40,8 +40,15 @@ class Portal {
   void store_range(const SlabHandle& slab, uint64_t offset_elems,
                    uint64_t n_elems, const void* in);
 
+  // v1: prefetch a contiguous elem range with one get_batch of cache lines
+  // (ADSC-like miss coalescing / Tutti-like batch submit).
+  void prefetch(const SlabHandle& slab, uint64_t offset_elems, uint64_t n_elems);
+
   void sync();  // flush dirty lines
   void invalidate();
+
+  // Flush all dirty lines with one put_batch when possible.
+  void sync_batched();
 
   const Stats& stats() const { return stats_; }
   void reset_stats() { stats_ = {}; }

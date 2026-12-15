@@ -79,6 +79,21 @@ int main() {
     portal.load(slab, 11, out.data());
     expect(portal.stats().hits >= 1, "portal hit");
 
+    // v1 batch + prefetch
+    iodirect::Store::Transfer xf[2];
+    xf[0] = {slab, 20, 1};
+    xf[1] = {slab, 21, 1};
+    std::vector<uint8_t> batch_in(64, 0x7e), batch_out(64, 0);
+    client.put_batch(xf, 2, batch_in.data());
+    client.get_batch(xf, 2, batch_out.data());
+    expect(batch_out[0] == 0x7e && batch_out[32] == 0x7e, "batch roundtrip");
+
+    portal.invalidate();
+    portal.prefetch(slab, 0, 64);
+    portal.reset_stats();
+    portal.load(slab, 0, out.data());
+    expect(portal.stats().hits >= 1, "prefetch hit");
+
     client.free(slab);
     expect(true, "free ok");
   } catch (const std::exception& e) {

@@ -72,15 +72,15 @@ store.free(slab);
 | Path | Status |
 |------|--------|
 | Host Store ↔ Unix/TCP server, in-memory slabs | **Real** in this repo |
-| Portal software cache (ADSC-like) | **Real** (host) |
+| Portal software cache (ADSC-like) + `prefetch` / `get_batch` | **Real** (host) |
 | CUDA portal | **Stub / emulated**: optional kernel touch; I/O still via host Store |
 | GPU doorbell → NVMe (Tutti/BaM style) | **Not implemented** (needs driver + topology) |
 | Production SCADA server / snvme | **Out of scope** |
 
 ## Protocol
 
-Domain id: `iodirect-swap:v0`. Ops: `handshake`, `alloc`, `free`, `get`, `put`, `ping`.  
-Framing: fixed 32-byte header (`magic=IODR`) + payload. Shared headers under `include/iodirect/protocol.hpp`.
+Domain id: `iodirect-swap:v0`. Ops: `handshake`, `alloc`, `free`, `get`, `put`, `ping`, plus v1 `get_batch` / `put_batch`.  
+Framing: fixed 32-byte header (`magic=IODR`) + payload. TCP sockets use `TCP_NODELAY`. Shared headers under `include/iodirect/protocol.hpp`.
 
 ## License
 

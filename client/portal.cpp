@@ -14,7 +14,7 @@ Portal::Portal(Store& store, size_t cache_lines, size_t line_elems)
 
 Portal::~Portal() {
   try {
-    sync();
+    sync_batched();
   } catch (...) {
     // Best-effort flush on destruction.
   }
@@ -134,14 +134,111 @@ void Portal::store_range(const SlabHandle& slab, uint64_t offset_elems,
   }
 }
 
+void Portal::prefetch(const SlabHandle& slab, uint64_t offset_elems,
+                      uint64_t n_elems) {
+  if (n_elems == 0) return;
+  const uint64_t first_line = offset_elems / line_elems_;
+  const uint64_t last_elem = offset_elems + n_elems - 1;
+  const uint64_t last_line = last_elem / line_elems_;
+
+  std::vector<Store::Transfer> xfers;
+  std::vector<uint64_t> line_indices;
+  xfers.reserve(static_cast<size_t>(last_line - first_line + 1));
+  for (uint64_t li = first_line; li <= last_line; ++li) {
+    LineKey key{slab.slab_id, li};
+    auto it = lines_.find(key);
+    if (it != lines_.end() && it->second.valid) continue;
+    uint64_t n = line_elems_;
+    const uint64_t offset = li * line_elems_;
+    if (slab.n_elems > 0) {
+      if (offset >= slab.n_elems) break;
+      n = std::min(n, slab.n_elems - offset);
+    }
+    Store::Transfer t;
+    t.slab = slab;
+    t.offset_elems = offset;
+    t.n_elems = n;
+    xfers.push_back(t);
+    line_indices.push_back(li);
+    if (xfers.size() == kMaxBatchOps) break;
+  }
+  if (xfers.empty()) return;
+
+  size_t total = 0;
+  for (const auto& t : xfers) {
+    total += static_cast<size_t>(t.n_elems * slab.elem_size);
+  }
+  std::vector<uint8_t> buf(total);
+  store_.get_batch(xfers.data(), xfers.size(), buf.data());
+  stats_.bytes_fetched += total;
+  stats_.misses += xfers.size();
+
+  size_t off = 0;
+  for (size_t i = 0; i < xfers.size(); ++i) {
+    evict_if_needed();
+    CacheLine line;
+    line.key = LineKey{slab.slab_id, line_indices[i]};
+    line.elem_size = slab.elem_size;
+    const size_t nbytes =
+        static_cast<size_t>(xfers[i].n_elems * slab.elem_size);
+    line.data.assign(buf.begin() + static_cast<std::ptrdiff_t>(off),
+                     buf.begin() + static_cast<std::ptrdiff_t>(off + nbytes));
+    line.valid = true;
+    line.dirty = false;
+    line.last_use = ++clock_;
+    lines_[line.key] = std::move(line);
+    off += nbytes;
+  }
+}
+
 void Portal::sync() {
   for (auto& kv : lines_) {
     flush_line(kv.second);
   }
 }
 
+void Portal::sync_batched() {
+  std::vector<Store::Transfer> xfers;
+  std::vector<CacheLine*> dirty;
+  size_t total = 0;
+  for (auto& kv : lines_) {
+    if (!kv.second.valid || !kv.second.dirty) continue;
+    Store::Transfer t;
+    t.slab.slab_id = kv.second.key.slab_id;
+    t.slab.elem_size = kv.second.elem_size;
+    t.offset_elems = kv.second.key.line_index * line_elems_;
+    t.n_elems = kv.second.data.size() / kv.second.elem_size;
+    xfers.push_back(t);
+    dirty.push_back(&kv.second);
+    total += kv.second.data.size();
+    if (xfers.size() == kMaxBatchOps) break;
+  }
+  if (xfers.empty()) return;
+
+  std::vector<uint8_t> buf(total);
+  size_t off = 0;
+  for (CacheLine* line : dirty) {
+    std::memcpy(buf.data() + off, line->data.data(), line->data.size());
+    off += line->data.size();
+  }
+  store_.put_batch(xfers.data(), xfers.size(), buf.data());
+  stats_.bytes_written += total;
+  stats_.flushes += xfers.size();
+  for (CacheLine* line : dirty) line->dirty = false;
+
+  // If capacity forced a partial flush, finish remaining with another pass.
+  bool more = false;
+  for (auto& kv : lines_) {
+    if (kv.second.valid && kv.second.dirty) {
+      more = true;
+      break;
+    }
+  }
+  if (more) sync_batched();
+}
+
 void Portal::invalidate() {
-  sync();
+  sync_batched();
   lines_.clear();
 }
 

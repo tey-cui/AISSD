@@ -125,6 +125,87 @@ void serve_session(Conn conn, SlabStore& store) {
         std::memcpy(reply_buf.data(), &ping, sizeof(ping));
         break;
       }
+      case Op::GetBatch: {
+        if (payload.size() < sizeof(BatchHeader)) {
+          st = Status::InvalidArg;
+          break;
+        }
+        BatchHeader bh{};
+        std::memcpy(&bh, payload.data(), sizeof(bh));
+        if (bh.count == 0 || bh.count > kMaxBatchOps) {
+          st = Status::InvalidArg;
+          break;
+        }
+        const size_t meta_bytes =
+            sizeof(BatchHeader) + bh.count * sizeof(TransferRequest);
+        if (payload.size() < meta_bytes) {
+          st = Status::InvalidArg;
+          break;
+        }
+        size_t total = 0;
+        std::vector<TransferRequest> reqs(bh.count);
+        for (uint32_t i = 0; i < bh.count; ++i) {
+          std::memcpy(&reqs[i],
+                      payload.data() + sizeof(BatchHeader) +
+                          i * sizeof(TransferRequest),
+                      sizeof(TransferRequest));
+          total += static_cast<size_t>(reqs[i].n_elems *
+                                       static_cast<uint64_t>(reqs[i].elem_size));
+        }
+        reply_buf.resize(total);
+        size_t off = 0;
+        for (uint32_t i = 0; i < bh.count; ++i) {
+          const auto& tr = reqs[i];
+          const size_t nbytes = static_cast<size_t>(
+              tr.n_elems * static_cast<uint64_t>(tr.elem_size));
+          if (!store.read(tr.slab_id, tr.offset_elems, tr.n_elems, tr.elem_size,
+                          reply_buf.data() + off)) {
+            reply_buf.clear();
+            st = Status::NotFound;
+            break;
+          }
+          off += nbytes;
+        }
+        break;
+      }
+      case Op::PutBatch: {
+        if (payload.size() < sizeof(BatchHeader)) {
+          st = Status::InvalidArg;
+          break;
+        }
+        BatchHeader bh{};
+        std::memcpy(&bh, payload.data(), sizeof(bh));
+        if (bh.count == 0 || bh.count > kMaxBatchOps) {
+          st = Status::InvalidArg;
+          break;
+        }
+        size_t cursor =
+            sizeof(BatchHeader) + bh.count * sizeof(TransferRequest);
+        if (payload.size() < cursor) {
+          st = Status::InvalidArg;
+          break;
+        }
+        for (uint32_t i = 0; i < bh.count; ++i) {
+          TransferRequest tr{};
+          std::memcpy(&tr,
+                      payload.data() + sizeof(BatchHeader) +
+                          i * sizeof(TransferRequest),
+                      sizeof(tr));
+          const size_t nbytes = static_cast<size_t>(
+              tr.n_elems * static_cast<uint64_t>(tr.elem_size));
+          if (payload.size() < cursor + nbytes) {
+            st = Status::InvalidArg;
+            break;
+          }
+          if (!store.write(tr.slab_id, tr.offset_elems, tr.n_elems, tr.elem_size,
+                           payload.data() + cursor)) {
+            st = Status::NotFound;
+            break;
+          }
+          cursor += nbytes;
+        }
+        break;
+      }
       default:
         st = Status::InvalidArg;
         break;

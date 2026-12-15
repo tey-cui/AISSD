@@ -143,6 +143,72 @@ void Store::put(const SlabHandle& slab, uint64_t offset_elems, uint64_t n_elems,
   throw_if_bad(static_cast<Status>(h.status), "put");
 }
 
+void Store::get_batch(const Transfer* transfers, size_t count,
+                      void* out_concat) {
+  if (count == 0 || count > kMaxBatchOps) {
+    throw Error(Status::InvalidArg, "get_batch count");
+  }
+  std::vector<uint8_t> req(sizeof(BatchHeader) + count * sizeof(TransferRequest));
+  BatchHeader bh{};
+  bh.count = static_cast<uint32_t>(count);
+  std::memcpy(req.data(), &bh, sizeof(bh));
+  size_t expect = 0;
+  for (size_t i = 0; i < count; ++i) {
+    TransferRequest tr{};
+    tr.slab_id = transfers[i].slab.slab_id;
+    tr.offset_elems = transfers[i].offset_elems;
+    tr.n_elems = transfers[i].n_elems;
+    tr.elem_size = transfers[i].slab.elem_size;
+    std::memcpy(req.data() + sizeof(BatchHeader) + i * sizeof(TransferRequest),
+                &tr, sizeof(tr));
+    expect += static_cast<size_t>(tr.n_elems * static_cast<uint64_t>(tr.elem_size));
+  }
+  std::vector<uint8_t> resp;
+  MessageHeader h = impl_->rpc(Op::GetBatch, req.data(), req.size(), resp);
+  throw_if_bad(static_cast<Status>(h.status), "get_batch");
+  if (resp.size() != expect) {
+    throw Error(Status::ProtocolError, "get_batch payload size mismatch");
+  }
+  std::memcpy(out_concat, resp.data(), expect);
+}
+
+void Store::put_batch(const Transfer* transfers, size_t count,
+                      const void* in_concat) {
+  if (count == 0 || count > kMaxBatchOps) {
+    throw Error(Status::InvalidArg, "put_batch count");
+  }
+  size_t data_bytes = 0;
+  for (size_t i = 0; i < count; ++i) {
+    data_bytes += static_cast<size_t>(
+        transfers[i].n_elems *
+        static_cast<uint64_t>(transfers[i].slab.elem_size));
+  }
+  std::vector<uint8_t> req(sizeof(BatchHeader) +
+                           count * sizeof(TransferRequest) + data_bytes);
+  BatchHeader bh{};
+  bh.count = static_cast<uint32_t>(count);
+  std::memcpy(req.data(), &bh, sizeof(bh));
+  const auto* src = static_cast<const uint8_t*>(in_concat);
+  size_t cursor = sizeof(BatchHeader) + count * sizeof(TransferRequest);
+  for (size_t i = 0; i < count; ++i) {
+    TransferRequest tr{};
+    tr.slab_id = transfers[i].slab.slab_id;
+    tr.offset_elems = transfers[i].offset_elems;
+    tr.n_elems = transfers[i].n_elems;
+    tr.elem_size = transfers[i].slab.elem_size;
+    std::memcpy(req.data() + sizeof(BatchHeader) + i * sizeof(TransferRequest),
+                &tr, sizeof(tr));
+    const size_t nbytes = static_cast<size_t>(
+        tr.n_elems * static_cast<uint64_t>(tr.elem_size));
+    std::memcpy(req.data() + cursor, src, nbytes);
+    src += nbytes;
+    cursor += nbytes;
+  }
+  std::vector<uint8_t> resp;
+  MessageHeader h = impl_->rpc(Op::PutBatch, req.data(), req.size(), resp);
+  throw_if_bad(static_cast<Status>(h.status), "put_batch");
+}
+
 std::pair<uint64_t, uint64_t> Store::ping() {
   PingPayload ping{};
   ping.client_ns = mono_ns();

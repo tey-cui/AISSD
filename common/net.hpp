@@ -44,4 +44,7 @@ int listen_unix(const std::string& path, int backlog = 16);
 int listen_tcp(uint16_t port, int backlog = 16);
 Conn accept_conn(int listen_fd);
 
+// Best-effort TCP_NODELAY; no-op / ignored errors on non-TCP fds.
+void set_tcp_nodelay(int fd);
+
 }  // namespace iodirect
