@@ -1,6 +1,6 @@
 #pragma once
 
-#include "iodirect/engine/block_pool.hpp"
+#include "iodirect/engine/kv_page_manager.hpp"
 #include "iodirect/engine/types.hpp"
 
 #include <cstdint>
@@ -9,17 +9,16 @@
 namespace iodirect {
 namespace engine {
 
-// Stub "transformer": no weights; produces fake logits and touches KV pages.
+// Stub "transformer": no weights; produces fake logits and touches KV via
+// contiguous virtual page indices (vAttention-style), not a block_table walk.
 class FakeModel {
  public:
   explicit FakeModel(const ModelConfig& cfg) : cfg_(cfg) {}
 
-  // Prefill: materialize KV into allocated pages; return argmax stub token.
-  uint32_t prefill(SequenceState& seq, BlockPool& pool,
+  uint32_t prefill(SequenceState& seq, KvPageManager& pages,
                    std::vector<TimelineEvent>* timeline);
 
-  // Decode one step: assume KV pages resident in pool; append fake token.
-  uint32_t decode_step(SequenceState& seq, BlockPool& pool,
+  uint32_t decode_step(SequenceState& seq, KvPageManager& pages,
                        std::vector<TimelineEvent>* timeline);
 
  private:

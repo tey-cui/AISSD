@@ -14,9 +14,13 @@ struct ModelConfig {
   uint32_t num_layers = 2;
   uint32_t num_kv_heads = 4;
   uint32_t head_dim = 8;
-  uint32_t block_size = 16;   // tokens per KV page
-  uint32_t max_blocks = 64;   // physical block pool
-  uint32_t vocab_size = 128;  // fake logits width
+  uint32_t block_size = 16;      // tokens per KV page
+  uint32_t max_blocks = 64;      // physical block pool
+  uint32_t vocab_size = 128;     // fake logits width
+  // vAttention-inspired virtual span (host stub; not CUDA VMM)
+  uint32_t max_batch = 4;        // concurrent req_id slots
+  uint32_t max_seq_tokens = 256; // virtual capacity per req
+  bool deferred_reclaim = true;  // keep phys maps on free_reqid
 };
 
 inline uint32_t block_bytes(const ModelConfig& c) {
@@ -57,8 +61,11 @@ struct TimelineEvent {
 
 struct SequenceState {
   uint32_t seq_id = 0;
+  uint32_t req_id = 0;  // vAttention-style slot in KvPageManager
   std::vector<uint32_t> tokens;
-  std::vector<uint32_t> block_table;  // logical page → physical block id
+  // Contiguous virtual pages [0, n); physical ids via KvPageManager page table.
+  // Populated for IO as mapped physical block list (not a vLLM block_table).
+  std::vector<uint32_t> block_table;
   uint32_t num_tokens = 0;
 };
 

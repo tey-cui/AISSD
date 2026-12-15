@@ -1,6 +1,7 @@
 add_library(iodirect_engine STATIC
   block_pool.cpp
   kv_connector.cpp
+  kv_page_manager.cpp
   fake_model.cpp
   engine.cpp
 )

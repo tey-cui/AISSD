@@ -90,7 +90,7 @@ Without CUDA, the **CPU device emulator** uses the same `sq_enqueue` / `sq_submi
 
 ## vLLM-like engine demo (paged KV ↔ gpu_sim)
 
-Stub scheduler + paged KV block table. Prefill **stores** KV pages and decode **loads** them through `KvIoConnector` → **gpu_sim QueuePair / LocalSlab** (not Portal). Compute is a fake-logits placeholder (no weights).
+Stub scheduler + **vAttention-inspired** page manager (`alloc_reqid` / `step` / `free_reqid`: virtual contiguous span, lazy physical map, deferred reclaim). Prefill **stores** and decode **loads** via `KvIoConnector` → **gpu_sim QueuePair / LocalSlab**. Fake logits only (no weights / CUDA VMM).
 
 ```bash
 ./build/examples/engine_demo --prompt-len 24 --max-new 4

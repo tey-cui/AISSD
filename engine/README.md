@@ -4,32 +4,41 @@ Tiny **paged-KV inference engine** that plugs KV load/store into the existing
 **gpu_sim** path (`QueuePair` + **LocalSlab**). Concepts only — not a vLLM fork,
 no real Tutti/snvme, no GPU weights required.
 
+Page management follows **vAttention** ideas (virtual contiguous KV + lazy
+physical mapping) on the host — **not** CUDA VMM. See Project Library
+`docs/vattention-lessons.md`.
+
 ## What maps to what
 
-| vLLM-ish idea | Here |
-|---------------|------|
-| KV pages / blocks | `BlockPool` free list + `SequenceState::block_table` |
-| Prefill / decode | `FakeModel` stubs (deterministic fake logits) |
-| Block manager IO | `KvIoConnector::store_kv_blocks` / `load_kv_blocks` |
-| Device IO path | **gpu_sim** `sq_enqueue` → `sq_submit` → `wait_cq` → **LocalSlab** |
+| Idea | Here |
+|------|------|
+| vAttention virtual span | `KvPageManager` per-`req_id` contiguous virt pages |
+| Lazy physical map | `step(req, seq_len)` allocs from `BlockPool` |
+| Deferred reclaim | `free_reqid` may keep maps for next `alloc_reqid` |
+| Prefill / decode | `FakeModel` touches **virt** pages (fake logits) |
+| Block IO | `KvIoConnector` on **mapped physical** ids → gpu_sim |
+| Device IO path | `sq_enqueue` → `sq_submit` → `wait_cq` → **LocalSlab** |
 
 **IO connector target:** `gpu_sim` QueuePair with LocalSlab (default).  
 Not the host Portal RPC cache — that remains available for other demos.
+
+**Real vs simplified:** virtual indices + lazy phys map + deferred reclaim are
+real in this stub; CUDA VMM, map∥compute overlap, and multi-layer \(2N\)
+tensors are **not** implemented.
 
 ## Layout
 
 ```text
 engine/include/iodirect/engine/
-  types.hpp         ModelConfig, TimelineEvent, SequenceState
-  block_pool.hpp    physical block free list + host staging
-  kv_connector.hpp  load_kv_blocks / store_kv_blocks → GpuIoRuntime
-  fake_model.hpp    stub compute
-  engine.hpp        scheduler stub + run(prompt, max_new)
+  types.hpp            ModelConfig, TimelineEvent, SequenceState
+  block_pool.hpp       physical free list + host staging
+  kv_page_manager.hpp  alloc_reqid / step / free_reqid (vAttention-like)
+  kv_connector.hpp     load_kv_blocks / store_kv_blocks → GpuIoRuntime
+  fake_model.hpp       stub compute (virt-contiguous)
+  engine.hpp           scheduler stub + run(prompt, max_new)
 ```
 
 ## Build & run
-
-From repo root (same CMake as the rest of AISSD):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DIODIRECT_ENABLE_CUDA=OFF
