@@ -12,28 +12,37 @@ int main(int argc, char** argv) {
   std::string path = "/tmp/iodirect.sock";
   std::string host;
   uint16_t port = 0;
-  bool use_local = false;
+  // Default to local slab (portable Windows story; no server required).
+  bool use_local = true;
+  bool transport_set = false;
   auto backend = iodirect::gpu_sim::DeviceBackend::CpuEmulator;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--unix" && i + 1 < argc) {
       path = argv[++i];
+      use_local = false;
+      transport_set = true;
     } else if (a == "--tcp" && i + 1 < argc) {
       const std::string hp = argv[++i];
       const auto colon = hp.find(':');
       host = hp.substr(0, colon);
       port = static_cast<uint16_t>(std::stoi(hp.substr(colon + 1)));
+      use_local = false;
+      transport_set = true;
     } else if (a == "--local") {
       use_local = true;
+      transport_set = true;
     } else if (a == "--cuda") {
       backend = iodirect::gpu_sim::DeviceBackend::Cuda;
     } else if (a == "-h" || a == "--help") {
       std::cerr << "Usage: " << argv[0]
-                << " [--local | --unix PATH | --tcp HOST:PORT] [--cuda]\n";
+                << " [--local | --unix PATH | --tcp HOST:PORT] [--cuda]\n"
+                << "  Default: --local\n";
       return 0;
     }
   }
+  (void)transport_set;
 
   try {
     constexpr uint32_t kElem = 64;

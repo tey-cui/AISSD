@@ -132,6 +132,13 @@ GpuIoRuntime::GpuIoRuntime(std::unique_ptr<LocalSlabIoBackend> local,
     : local_ptr_(local.get()) {
   backend_ = std::move(local);
   init_queues(queue_depth);
+  inline_drain_ = true;  // BaM-like: avoid extra host thread hop for demos
+}
+
+std::unique_ptr<GpuIoRuntime> GpuIoRuntime::create_local(uint64_t max_bytes,
+                                                         uint32_t queue_depth) {
+  auto local = std::make_unique<LocalSlabIoBackend>(max_bytes);
+  return std::make_unique<GpuIoRuntime>(std::move(local), queue_depth);
 }
 
 GpuIoRuntime::~GpuIoRuntime() { stop(); }
@@ -139,6 +146,8 @@ GpuIoRuntime::~GpuIoRuntime() { stop(); }
 LocalSlabIoBackend* GpuIoRuntime::local_backend() { return local_ptr_; }
 
 void GpuIoRuntime::start() {
+  // Inline-drain mode: submitter is the controller; no background thread.
+  if (inline_drain_) return;
   bool expected = false;
   if (!run_.compare_exchange_strong(expected, true)) return;
   sim_thread_ = std::thread([this] { simulator_main(); });
@@ -231,7 +240,9 @@ void GpuIoRuntime::simulator_main() {
 void GpuIoRuntime::device_submit(const Sqe* sqes, size_t count,
                                 DeviceBackend backend) {
   if (count == 0) return;
-  if (!run_.load(std::memory_order_acquire)) start();
+  if (!inline_drain_) {
+    if (!run_.load(std::memory_order_acquire)) start();
+  }
 
   backend = resolve_backend(backend);
   {
@@ -252,7 +263,12 @@ void GpuIoRuntime::device_submit(const Sqe* sqes, size_t count,
     cpu_device_submit_batch(&qp_, sqes, count);
   }
 
-  wake_cv_.notify_all();
+  if (inline_drain_) {
+    // Submitter acts as the "controller" drain (sim of BaM NVMe processing).
+    drain_once();
+  } else {
+    wake_cv_.notify_all();
+  }
 }
 
 void GpuIoRuntime::device_get(const SlabHandle& slab, uint64_t offset_elems,

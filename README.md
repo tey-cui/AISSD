@@ -24,13 +24,27 @@ examples/           smoke_demo, bench_latency, gpu_sim_demo, bench_gpu_sim
 tests/              protocol + gpu_sim smoke tests
 ```
 
-## Build
+## Build (Linux)
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DIODIRECT_ENABLE_CUDA=OFF
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+## Build & demo (Windows)
+
+No WSL, kernel, or NVMe required. Prefer **LocalSlab** (`windows_demo`).
+
+See **[`demo/windows/README.md`](demo/windows/README.md)** for Visual Studio / CMake steps.
+
+```bat
+cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DIODIRECT_ENABLE_CUDA=OFF
+cmake --build build-win --config Release
+.\build-win\Release\windows_demo.exe
+```
+
+Unix sockets are unavailable on Windows; use `--local` or `--tcp`.
 
 ## Run (Unix / TCP server)
 
@@ -61,16 +75,17 @@ device cq_poll / wait_cq
 ```
 
 ```bash
-# No server needed (in-process slab data plane)
-./build/examples/gpu_sim_demo --local
+# Default: in-process LocalSlab (also the Windows story)
+./build/examples/windows_demo
+./build/examples/gpu_sim_demo
 ./build/examples/bench_gpu_sim --local --iters 400
 
-# Via iodirectd
+# Via iodirectd (POSIX unix or TCP)
 ./build/examples/gpu_sim_demo --unix /tmp/iodirect.sock
-./build/examples/bench_gpu_sim --unix /tmp/iodirect.sock --iters 400
+./build/examples/gpu_sim_demo --tcp 127.0.0.1:9701
 ```
 
-Without CUDA, the **CPU device emulator** uses the same `sq_enqueue` / `sq_submit` / `cq_poll` APIs as optional CUDA kernels.
+Without CUDA, the **CPU device emulator** uses the same `sq_enqueue` / `sq_submit` / `cq_poll` APIs as optional CUDA kernels. LocalSlab uses **inline drain** (submitter completes CQ) for low demo latency.
 
 ## Emulated vs hardware-real
 

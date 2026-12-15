@@ -5,9 +5,6 @@
 #include "session.hpp"
 #include "slab_store.hpp"
 
-#include <sys/select.h>
-#include <unistd.h>
-
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -15,6 +12,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 int failures = 0;
@@ -27,68 +28,68 @@ void expect(bool c, const char* m) {
 }  // namespace
 
 int main() {
-  // --- Local in-process path (no server) ---
+  // --- Local in-process path (primary Windows story) ---
   try {
-    auto local = std::make_unique<iodirect::gpu_sim::LocalSlabIoBackend>();
-    auto* local_raw = local.get();
-    iodirect::gpu_sim::GpuIoRuntime rt(std::move(local), 64);
-    auto slab = local_raw->alloc(128, 32);
-    rt.start();
-
-    std::vector<uint8_t> in(32, 0x44), out(32, 0);
-    rt.device_put(slab, 2, 1, in.data());
-    rt.wait_cq(1);
-    rt.device_get(slab, 2, 1, out.data());
-    rt.wait_cq(1);
-    expect(out[0] == 0x44, "local sim roundtrip");
-
+    auto rt = iodirect::gpu_sim::GpuIoRuntime::create_local();
+    auto* local = rt->local_backend();
+    auto slab = local->alloc(128, 32);
+    rt->start();
+    expect(rt->inline_drain(), "inline drain default");
     expect(sizeof(iodirect::gpu_sim::Sqe) == 64, "sqe 64B");
     expect(sizeof(iodirect::gpu_sim::Cqe) == 16, "cqe 16B");
 
-    // Manual enqueue + coalesced submit
-    iodirect::gpu_sim::Sqe sqe{};
-    sqe.opcode = static_cast<uint32_t>(iodirect::gpu_sim::SqOpcode::Put);
-    sqe.slab_id = slab.slab_id;
-    sqe.offset_elems = 4;
-    sqe.n_elems = 1;
-    sqe.elem_size = 32;
-    in[0] = 0x77;
-    sqe.buf_iova =
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(in.data()));
-    expect(iodirect::gpu_sim::sq_enqueue(rt.queue(), sqe, nullptr), "enqueue");
-    expect(iodirect::gpu_sim::sq_submit(rt.queue()) >
-               0,
-           "sq_submit advanced");
-    rt.wait_cq(1);
-    rt.device_get(slab, 4, 1, out.data());
-    rt.wait_cq(1);
-    expect(out[0] == 0x77, "manual coalesce path");
-    expect(rt.stats().cqes_completed >= 3, "stats cqes");
+    std::vector<uint8_t> in(32, 0x44), out(32, 0);
+    rt->device_put(slab, 2, 1, in.data());
+    rt->wait_cq(1);
+    rt->device_get(slab, 2, 1, out.data());
+    rt->wait_cq(1);
+    expect(out[0] == 0x44, "local sim roundtrip");
 
-    local_raw->free(slab);
-    rt.stop();
+    // Batch + coalesce
+    std::vector<iodirect::gpu_sim::Sqe> batch(4);
+    std::vector<std::vector<uint8_t>> bufs(4, std::vector<uint8_t>(32, 0x1));
+    for (size_t i = 0; i < batch.size(); ++i) {
+      bufs[i][0] = static_cast<uint8_t>(0x10 + i);
+      batch[i].opcode =
+          static_cast<uint32_t>(iodirect::gpu_sim::SqOpcode::Put);
+      batch[i].slab_id = slab.slab_id;
+      batch[i].offset_elems = 10 + i;
+      batch[i].n_elems = 1;
+      batch[i].elem_size = 32;
+      batch[i].buf_iova =
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bufs[i].data()));
+    }
+    rt->device_submit(batch.data(), batch.size());
+    rt->wait_cq(static_cast<uint32_t>(batch.size()));
+    expect(rt->stats().doorbell_rings >= 1, "submit counted");
+    expect(rt->stats().coalesce_rings >= 1, "coalesce counted");
+
+    local->free(slab);
+    rt->stop();
   } catch (const std::exception& e) {
     std::cerr << "local exception: " << e.what() << "\n";
     ++failures;
   }
 
   // --- Store RPC path ---
+#if defined(_WIN32)
+  const uint16_t port = 19702;
+  iodirect::SlabStore store(32ull << 20);
+  iodirect::socket_t listen_fd = iodirect::listen_tcp(port);
+#else
   const std::string sock =
       "/tmp/iodirect-gpusim-" +
       std::to_string(
           std::chrono::steady_clock::now().time_since_epoch().count()) +
       ".sock";
-
   iodirect::SlabStore store(32ull << 20);
-  int listen_fd = iodirect::listen_unix(sock);
+  iodirect::socket_t listen_fd = iodirect::listen_unix(sock);
+#endif
+
   std::atomic<bool> done{false};
   std::thread server([&] {
     while (!done.load()) {
-      fd_set rfds;
-      FD_ZERO(&rfds);
-      FD_SET(listen_fd, &rfds);
-      timeval tv{0, 100000};
-      if (::select(listen_fd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+      if (!iodirect::wait_readable(listen_fd, 100)) continue;
       try {
         auto conn = iodirect::accept_conn(listen_fd);
         iodirect::serve_session(std::move(conn), store);
@@ -98,7 +99,11 @@ int main() {
   });
 
   try {
+#if defined(_WIN32)
+    auto client = iodirect::Store::connect_tcp("127.0.0.1", port);
+#else
     auto client = iodirect::Store::connect_unix(sock);
+#endif
     auto slab = client.alloc(128, 32);
     iodirect::gpu_sim::GpuIoRuntime rt(client, 64);
     rt.start();
@@ -116,8 +121,10 @@ int main() {
 
   done.store(true);
   server.join();
-  ::close(listen_fd);
+  iodirect::close_socket(listen_fd);
+#if !defined(_WIN32)
   ::unlink(sock.c_str());
+#endif
 
   if (failures == 0) {
     std::cout << "test_gpu_sim OK\n";

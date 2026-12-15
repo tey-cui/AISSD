@@ -109,8 +109,13 @@ class GpuIoRuntime {
   explicit GpuIoRuntime(Store& store, uint32_t queue_depth = kDefaultQueueDepth);
 
   // Local in-process slab constructor (no server required).
+  // Enables inline drain by default (submitter drains SQ → lower demo latency).
   explicit GpuIoRuntime(std::unique_ptr<LocalSlabIoBackend> local,
                         uint32_t queue_depth = kDefaultQueueDepth);
+
+  // Convenience factory for the Windows / no-server story.
+  static std::unique_ptr<GpuIoRuntime> create_local(
+      uint64_t max_bytes = 256ull << 20, uint32_t queue_depth = kDefaultQueueDepth);
 
   ~GpuIoRuntime();
 
@@ -123,6 +128,10 @@ class GpuIoRuntime {
 
   // When using LocalSlabIoBackend, allocate slabs here.
   LocalSlabIoBackend* local_backend();
+
+  // If true, device_submit drains SQ on the calling thread (good for LocalSlab).
+  void set_inline_drain(bool enabled) { inline_drain_ = enabled; }
+  bool inline_drain() const { return inline_drain_; }
 
   void start();
   void stop();
@@ -169,6 +178,7 @@ class GpuIoRuntime {
 
   RuntimeStats stats_{};
   mutable std::mutex stats_mu_;
+  bool inline_drain_ = false;
 };
 
 }  // namespace gpu_sim

@@ -12,6 +12,11 @@ option(IODIRECT_ENABLE_CUDA "Build CUDA portal stubs when nvcc is available" ON)
 option(IODIRECT_BUILD_EXAMPLES "Build example programs" ON)
 option(IODIRECT_BUILD_TESTS "Build smoke tests" ON)
 
+if(WIN32)
+  message(STATUS "Windows build: TCP + LocalSlab demos; Unix sockets disabled")
+  # CUDA optional; Windows audience demo does not require it.
+endif()
+
 include(CheckLanguage)
 if(IODIRECT_ENABLE_CUDA)
   check_language(CUDA)

@@ -13,7 +13,9 @@ target_include_directories(iodirect_client PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(iodirect_client PUBLIC iodirect_common Threads::Threads)
-target_compile_options(iodirect_client PRIVATE -Wall -Wextra -Wpedantic)
+if(NOT WIN32)
+  target_compile_options(iodirect_client PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 if(IODIRECT_HAS_CUDA)
   target_compile_definitions(iodirect_client PUBLIC IODIRECT_HAS_CUDA=1)

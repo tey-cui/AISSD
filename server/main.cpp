@@ -2,16 +2,17 @@
 #include "session.hpp"
 #include "slab_store.hpp"
 
-#include <sys/select.h>
-#include <unistd.h>
-
 #include <atomic>
 #include <csignal>
-#include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -22,17 +23,28 @@ void on_signal(int) { g_stop.store(true); }
 void usage(const char* argv0) {
   std::cerr
       << "Usage: " << argv0
-      << " [--unix PATH] [--tcp PORT] [--max-bytes N]\n"
+      << " [--tcp PORT] [--unix PATH] [--max-bytes N]\n"
+#if defined(_WIN32)
+      << "  Windows default: --tcp 9701 (unix sockets unavailable)\n";
+#else
       << "  Default: --unix /tmp/iodirect.sock\n";
+#endif
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+  iodirect::net_global_init();
+
   std::string unix_path = "/tmp/iodirect.sock";
-  uint16_t tcp_port = 0;
+  uint16_t tcp_port = 9701;
   uint64_t max_bytes = 512ull << 20;
+#if defined(_WIN32)
+  bool use_unix = false;
+#else
   bool use_unix = true;
+  tcp_port = 0;
+#endif
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -55,10 +67,12 @@ int main(int argc, char** argv) {
   }
 
   std::signal(SIGINT, on_signal);
+#if !defined(_WIN32)
   std::signal(SIGTERM, on_signal);
+#endif
 
   iodirect::SlabStore store(max_bytes);
-  int listen_fd = -1;
+  iodirect::socket_t listen_fd = iodirect::kInvalidSocket;
   try {
     if (use_unix) {
       listen_fd = iodirect::listen_unix(unix_path);
@@ -76,29 +90,16 @@ int main(int argc, char** argv) {
 
   std::vector<std::thread> workers;
   while (!g_stop.load()) {
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(listen_fd, &rfds);
-    timeval tv{};
-    tv.tv_sec = 0;
-    tv.tv_usec = 200000;
-    const int ready = ::select(listen_fd + 1, &rfds, nullptr, nullptr, &tv);
-    if (ready < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (ready == 0) continue;
-
+    if (!iodirect::wait_readable(listen_fd, 200)) continue;
     try {
       auto conn = iodirect::accept_conn(listen_fd);
-      workers.emplace_back(
-          [c = std::move(conn), &store]() mutable {
-            try {
-              iodirect::serve_session(std::move(c), store);
-            } catch (const std::exception& e) {
-              std::cerr << "session error: " << e.what() << std::endl;
-            }
-          });
+      workers.emplace_back([c = std::move(conn), &store]() mutable {
+        try {
+          iodirect::serve_session(std::move(c), store);
+        } catch (const std::exception& e) {
+          std::cerr << "session error: " << e.what() << std::endl;
+        }
+      });
     } catch (const std::exception& e) {
       if (!g_stop.load()) {
         std::cerr << "accept error: " << e.what() << std::endl;
@@ -106,8 +107,10 @@ int main(int argc, char** argv) {
     }
   }
 
-  ::close(listen_fd);
+  iodirect::close_socket(listen_fd);
+#if !defined(_WIN32)
   if (use_unix) ::unlink(unix_path.c_str());
+#endif
   for (auto& t : workers) {
     if (t.joinable()) t.join();
   }

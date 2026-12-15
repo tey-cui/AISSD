@@ -6,9 +6,6 @@
 #include "session.hpp"
 #include "slab_store.hpp"
 
-#include <sys/select.h>
-#include <unistd.h>
-
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -16,6 +13,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -31,21 +32,38 @@ void expect(bool cond, const char* msg) {
 }  // namespace
 
 int main() {
-  const std::string sock = "/tmp/iodirect-test-" +
-                           std::to_string(
-                               std::chrono::steady_clock::now().time_since_epoch().count()) +
-                           ".sock";
-
+#if defined(_WIN32)
+  // Prefer TCP on Windows (no AF_UNIX).
+  const uint16_t port = 19701;
   iodirect::SlabStore store(64ull << 20);
-  int listen_fd = iodirect::listen_unix(sock);
+  iodirect::socket_t listen_fd = iodirect::listen_tcp(port);
   std::atomic<bool> done{false};
   std::thread server([&] {
     while (!done.load()) {
-      fd_set rfds;
-      FD_ZERO(&rfds);
-      FD_SET(listen_fd, &rfds);
-      timeval tv{0, 100000};
-      if (::select(listen_fd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+      if (!iodirect::wait_readable(listen_fd, 100)) continue;
+      try {
+        auto conn = iodirect::accept_conn(listen_fd);
+        iodirect::serve_session(std::move(conn), store);
+      } catch (...) {
+      }
+    }
+  });
+
+  try {
+    auto client = iodirect::Store::connect_tcp("127.0.0.1", port);
+#else
+  const std::string sock =
+      "/tmp/iodirect-test-" +
+      std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()) +
+      ".sock";
+
+  iodirect::SlabStore store(64ull << 20);
+  iodirect::socket_t listen_fd = iodirect::listen_unix(sock);
+  std::atomic<bool> done{false};
+  std::thread server([&] {
+    while (!done.load()) {
+      if (!iodirect::wait_readable(listen_fd, 100)) continue;
       try {
         auto conn = iodirect::accept_conn(listen_fd);
         iodirect::serve_session(std::move(conn), store);
@@ -56,6 +74,7 @@ int main() {
 
   try {
     auto client = iodirect::Store::connect_unix(sock);
+#endif
     auto slab = client.alloc(256, 32);
     expect(slab.valid(), "alloc valid");
 
@@ -73,13 +92,11 @@ int main() {
     portal.load(slab, 10, out.data());
     expect(out[0] == 0x42, "portal persist");
 
-    // Warm line: second load should hit
     portal.reset_stats();
     portal.load(slab, 10, out.data());
     portal.load(slab, 11, out.data());
     expect(portal.stats().hits >= 1, "portal hit");
 
-    // v1 batch + prefetch
     iodirect::Store::Transfer xf[2];
     xf[0] = {slab, 20, 1};
     xf[1] = {slab, 21, 1};
@@ -103,8 +120,10 @@ int main() {
 
   done.store(true);
   server.join();
-  ::close(listen_fd);
+  iodirect::close_socket(listen_fd);
+#if !defined(_WIN32)
   ::unlink(sock.c_str());
+#endif
 
   if (failures == 0) {
     std::cout << "test_protocol OK\n";
