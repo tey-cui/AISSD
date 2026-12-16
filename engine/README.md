@@ -129,7 +129,10 @@ Windows (LocalSlab, no server):
 
 ```bat
 cmake --build build-win --config Release --target engine_demo
-.\build-win\Release\engine_demo.exe
+.\build-win\examples\Release\engine_demo.exe
+cd build-win && ctest -C Release --output-on-failure   :: 8 tests
 ```
+
+Full Windows build/run/test guide: [`demo/windows/README.md`](../demo/windows/README.md).
 
 `windows_demo` is unchanged and should still build/run as before.

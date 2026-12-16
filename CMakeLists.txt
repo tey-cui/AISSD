@@ -14,6 +14,8 @@ option(IODIRECT_BUILD_TESTS "Build smoke tests" ON)
 
 if(WIN32)
   message(STATUS "Windows build: TCP + LocalSlab demos; Unix sockets disabled")
+  # winsock2.h pulls in windows.h; keep its min/max macros away from std::min/max.
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
   # CUDA optional; Windows audience demo does not require it.
 endif()
 

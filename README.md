@@ -42,7 +42,7 @@ See **[`demo/windows/README.md`](demo/windows/README.md)** for Visual Studio / C
 ```bat
 cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DIODIRECT_ENABLE_CUDA=OFF
 cmake --build build-win --config Release
-.\build-win\Release\windows_demo.exe
+.\build-win\examples\Release\windows_demo.exe
 ```
 
 Unix sockets are unavailable on Windows; use `--local` or `--tcp`.
