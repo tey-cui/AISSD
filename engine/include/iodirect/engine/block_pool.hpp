@@ -24,8 +24,11 @@ class BlockPool {
   float* data(uint32_t block_id);
   const float* data(uint32_t block_id) const;
 
-  // Fill block with a deterministic pattern from token span (fake KV write).
-  void fill_fake_kv(uint32_t block_id, uint32_t seq_id, uint32_t page_idx);
+  // Deterministic fake KV for a page, a pure function of `seed` (the engine
+  // passes a hash of the token prefix, so identical prefixes => identical KV).
+  void fill_fake_kv(uint32_t block_id, uint64_t seed);
+  bool check_fake_kv(uint32_t block_id, uint64_t seed) const;
+  void zero(uint32_t block_id);
 
  private:
   ModelConfig cfg_;

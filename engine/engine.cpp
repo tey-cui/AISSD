@@ -1,16 +1,22 @@
 #include "iodirect/engine/engine.hpp"
 
+#include <algorithm>
 #include <sstream>
 #include <stdexcept>
 
 namespace iodirect {
 namespace engine {
 
-Engine::Engine(ModelConfig cfg)
+Engine::Engine(ModelConfig cfg, std::shared_ptr<tiering::L2Adapter> l2,
+               tiering::TieringConfig tcfg)
     : cfg_(cfg),
       pages_(cfg_),
       connector_(cfg_),
-      model_(cfg_) {}
+      model_(cfg_) {
+  if (l2) {
+    tier_.reset(new tiering::KvTierManager(cfg_, tcfg, std::move(l2)));
+  }
+}
 
 EngineResult Engine::run(const std::vector<uint32_t>& prompt_tokens,
                          uint32_t max_new_tokens) {
@@ -34,12 +40,43 @@ EngineResult Engine::run(const std::vector<uint32_t>& prompt_tokens,
     result.timeline.push_back(std::move(ev));
   }
 
+  // --- Tier lookup: which leading chunks of the prompt are already in L2? ---
+  tiering::KvTierManager::Lookup lookup;
+  if (tier_) {
+    result.tier_enabled = true;
+    result.tier_chunk_tokens = tier_->chunk_tokens();
+    try {
+      lookup = tier_->lookup_prefix(seq.tokens, &result.timeline);
+    } catch (...) {
+      pages_.free_reqid(seq.req_id, /*defer_reclaim=*/false);
+      throw;
+    }
+    result.tier_hit_chunks = lookup.hit_chunks;
+  }
+
   // --- Prefill: step maps physical lazily, then fake compute + IO store ---
   if (!pages_.step(seq.req_id, seq.num_tokens, &result.timeline)) {
+    if (tier_) tier_->abandon(lookup);
     pages_.free_reqid(seq.req_id, /*defer_reclaim=*/false);
     throw std::runtime_error("Engine: step failed during prefill");
   }
-  seq.block_table = pages_.mapped_physical_blocks(seq.req_id);
+  seq.block_table = pages_.active_physical_blocks(seq.req_id);
+
+  uint32_t restored_chunks = 0;
+  if (tier_) {
+    try {
+      restored_chunks =
+          tier_->retrieve_prefix(lookup, pages_, seq.req_id, &result.timeline);
+    } catch (...) {
+      pages_.free_reqid(seq.req_id, /*defer_reclaim=*/false);
+      throw;
+    }
+    seq.restored_pages = restored_chunks * tier_->pages_per_chunk();
+    result.tier_restored_chunks = restored_chunks;
+    result.tier_reused_tokens = restored_chunks * tier_->chunk_tokens();
+  }
+  result.tier_computed_tokens =
+      static_cast<uint32_t>(prompt_tokens.size()) - result.tier_reused_tokens;
 
   {
     TimelineEvent ev;
@@ -50,8 +87,22 @@ EngineResult Engine::run(const std::vector<uint32_t>& prompt_tokens,
   }
 
   model_.prefill(seq, pages_, &result.timeline);
+  result.tier_verify_failures = seq.verify_failures;
+
+  if (tier_) {
+    // seq.tokens now holds prompt + first sampled token; only the prompt's
+    // full chunks are cacheable.
+    const std::vector<uint32_t> prompt_only(
+        seq.tokens.begin(), seq.tokens.begin() + prompt_tokens.size());
+    result.tier_stored_chunks = tier_->store_chunks(
+        prompt_only, restored_chunks, pages_, seq.req_id, &result.timeline);
+  }
+
   connector_.store_kv_blocks(pages_.physical_pool(), seq.block_table,
                              &result.timeline);
+
+  // Pages already persisted to the IO path (new decode pages are not).
+  size_t io_pages = seq.block_table.size();
 
   // Clear host staging to prove decode reloads from the IO path.
   for (uint32_t bid : seq.block_table) {
@@ -66,7 +117,7 @@ EngineResult Engine::run(const std::vector<uint32_t>& prompt_tokens,
       pages_.free_reqid(seq.req_id, /*defer_reclaim=*/false);
       throw std::runtime_error("Engine: step failed during decode");
     }
-    seq.block_table = pages_.mapped_physical_blocks(seq.req_id);
+    seq.block_table = pages_.active_physical_blocks(seq.req_id);
 
     {
       TimelineEvent ev;
@@ -78,17 +129,25 @@ EngineResult Engine::run(const std::vector<uint32_t>& prompt_tokens,
       result.timeline.push_back(std::move(ev));
     }
 
-    connector_.load_kv_blocks(pages_.physical_pool(), seq.block_table,
+    // Only reload pages that were stored; a page that just became live has no
+    // slab content yet (the slab may hold another request's bytes for that
+    // physical block id).
+    const std::vector<uint32_t> load_set(
+        seq.block_table.begin(),
+        seq.block_table.begin() +
+            static_cast<std::ptrdiff_t>(std::min(io_pages, seq.block_table.size())));
+    connector_.load_kv_blocks(pages_.physical_pool(), load_set,
                               &result.timeline);
     const uint32_t tok = model_.decode_step(seq, pages_, &result.timeline);
     result.output_tokens.push_back(tok);
 
     connector_.store_kv_blocks(pages_.physical_pool(), seq.block_table,
                                &result.timeline);
+    io_pages = seq.block_table.size();
   }
 
   result.blocks_used = pages_.mapped_pages(seq.req_id);
-  result.virt_pages_span = result.blocks_used;
+  result.virt_pages_span = pages_.active_pages(seq.req_id);
   result.map_calls = pages_.stats().map_calls;
   result.deferred_reuse_hits = pages_.stats().deferred_reuse_hits;
   result.io_store_bytes = connector_.bytes_stored();

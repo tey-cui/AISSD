@@ -61,6 +61,8 @@ int main() {
   const auto r_reuse = engine.run(prompt, 3);
   check(r_reuse.deferred_reuse_hits > hits_before,
         "expected deferred_reuse_hits after second request");
+  check(r_reuse.output_tokens == r.output_tokens,
+        "deferred-retained pages leaked stale KV into the next request");
 
   // Determinism: fresh engines with same prompt → same tokens (seq_id starts at 1).
   iodirect::engine::Engine engine2(cfg);

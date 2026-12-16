@@ -53,8 +53,16 @@ class KvPageManager {
   uint32_t phys_of(uint32_t req_id, uint32_t virt_page) const;
   uint32_t mapped_pages(uint32_t req_id) const;
 
-  // Physical block ids for pages [0, mapped) — for KvIoConnector.
+  // Physical block ids for pages [0, mapped) — includes deferred-retained
+  // pages beyond the live span.
   std::vector<uint32_t> mapped_physical_blocks(uint32_t req_id) const;
+
+  // Live span: pages made live by step() for the current sequence. A page
+  // becomes live (zero-filled) the first time step() covers it, even when its
+  // physical backing was retained by deferred reclaim, so stale bytes from a
+  // previous request can never leak into compute or IO.
+  uint32_t active_pages(uint32_t req_id) const;
+  std::vector<uint32_t> active_physical_blocks(uint32_t req_id) const;
 
   const PageManagerStats& stats() const { return stats_; }
   void force_reclaim(uint32_t req_id);  // unmap all physical for slot
@@ -70,6 +78,7 @@ class KvPageManager {
   // page_table_[req * max_pages + virt] = physical id or kInvalidPhys
   std::vector<uint32_t> page_table_;
   std::vector<uint32_t> mapped_count_;  // high-water mapped pages per req
+  std::vector<uint32_t> live_count_;     // live (zeroed/used) pages per req
   std::vector<uint8_t> active_;         // 1 = in use by a live sequence
   std::vector<uint32_t> free_reqids_;
 

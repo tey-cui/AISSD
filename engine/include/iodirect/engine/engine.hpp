@@ -7,9 +7,11 @@
 #include "iodirect/engine/fake_model.hpp"
 #include "iodirect/engine/kv_connector.hpp"
 #include "iodirect/engine/kv_page_manager.hpp"
+#include "iodirect/engine/tiering/kv_tier_manager.hpp"
 #include "iodirect/engine/types.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace iodirect {
@@ -26,11 +28,25 @@ struct EngineResult {
   uint64_t io_store_bytes = 0;
   uint64_t io_load_bytes = 0;
   uint32_t io_ops = 0;
+
+  // KV tiering (all zero when no L2 adapter is attached).
+  bool tier_enabled = false;
+  uint32_t tier_chunk_tokens = 0;
+  uint32_t tier_hit_chunks = 0;        // prefix chunks found in L2
+  uint32_t tier_restored_chunks = 0;   // chunks actually loaded into pages
+  uint32_t tier_reused_tokens = 0;     // prompt tokens not recomputed
+  uint32_t tier_computed_tokens = 0;   // prompt tokens prefilled this run
+  uint32_t tier_stored_chunks = 0;     // new chunks written to L2
+  uint32_t tier_verify_failures = 0;   // restored pages that mismatched
 };
 
 class Engine {
  public:
-  explicit Engine(ModelConfig cfg = {});
+  // With a non-null `l2`, prompts are prefix-cached through a KvTierManager
+  // (tier chunks of tcfg.tier_chunk_tokens, independent of block_size).
+  explicit Engine(ModelConfig cfg = {},
+                  std::shared_ptr<tiering::L2Adapter> l2 = nullptr,
+                  tiering::TieringConfig tcfg = {});
 
   EngineResult run(const std::vector<uint32_t>& prompt_tokens,
                    uint32_t max_new_tokens = 4);
@@ -38,12 +54,14 @@ class Engine {
   const ModelConfig& config() const { return cfg_; }
   KvIoConnector& connector() { return connector_; }
   KvPageManager& pages() { return pages_; }
+  tiering::KvTierManager* tier() { return tier_.get(); }
 
  private:
   ModelConfig cfg_;
   KvPageManager pages_;
   KvIoConnector connector_;
   FakeModel model_;
+  std::unique_ptr<tiering::KvTierManager> tier_;
   uint32_t next_seq_id_ = 1;
 };
 

@@ -21,6 +21,9 @@ class FakeModel {
   uint32_t decode_step(SequenceState& seq, KvPageManager& pages,
                        std::vector<TimelineEvent>* timeline);
 
+  // Per-page KV seeds for a token sequence (prefix-chained hash).
+  std::vector<uint64_t> page_seeds(const std::vector<uint32_t>& tokens) const;
+
  private:
   uint32_t fake_logits_argmax(uint32_t seed) const;
 

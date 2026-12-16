@@ -19,6 +19,7 @@ KvPageManager::KvPageManager(const ModelConfig& cfg)
   page_table_.assign(static_cast<size_t>(cfg_.max_batch) * max_pages_,
                      kInvalidPhys);
   mapped_count_.assign(cfg_.max_batch, 0);
+  live_count_.assign(cfg_.max_batch, 0);
   active_.assign(cfg_.max_batch, 0);
   free_reqids_.reserve(cfg_.max_batch);
   // Prefer higher ids first so deferred slots with maps (often low ids from
@@ -57,6 +58,7 @@ uint32_t KvPageManager::alloc_reqid() {
     free_reqids_.pop_back();
   }
   active_[req_id] = 1;
+  live_count_[req_id] = 0;
   return req_id;
 }
 
@@ -146,6 +148,12 @@ bool KvPageManager::step(uint32_t req_id, uint32_t num_tokens,
     }
   }
 
+  // Pages entering the live span start zeroed (fresh or deferred-retained).
+  for (uint32_t p = live_count_[req_id]; p < need; ++p) {
+    pool_.zero(phys_of(req_id, p));
+  }
+  if (need > live_count_[req_id]) live_count_[req_id] = need;
+
   // Shrink not required for growing decode; if seq shrinks, leave maps
   // (deferred) — matches "do not eagerly unmap" spirit.
   if (timeline) {
@@ -195,6 +203,22 @@ std::vector<uint32_t> KvPageManager::mapped_physical_blocks(
   if (req_id >= cfg_.max_batch) return out;
   out.reserve(mapped_count_[req_id]);
   for (uint32_t p = 0; p < mapped_count_[req_id]; ++p) {
+    out.push_back(phys_of(req_id, p));
+  }
+  return out;
+}
+
+uint32_t KvPageManager::active_pages(uint32_t req_id) const {
+  if (req_id >= cfg_.max_batch) return 0;
+  return live_count_[req_id];
+}
+
+std::vector<uint32_t> KvPageManager::active_physical_blocks(
+    uint32_t req_id) const {
+  std::vector<uint32_t> out;
+  if (req_id >= cfg_.max_batch) return out;
+  out.reserve(live_count_[req_id]);
+  for (uint32_t p = 0; p < live_count_[req_id]; ++p) {
     out.push_back(phys_of(req_id, p));
   }
   return out;

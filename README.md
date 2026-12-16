@@ -97,6 +97,8 @@ Stub scheduler + **vAttention-inspired** page manager (`alloc_reqid` / `step` / 
 ./build/tests/test_engine
 ```
 
+**KV tiering (LMCache-style L2):** `engine/.../tiering/` provides an `L2Adapter` contract modelled on LMCache's `L2AdapterInterface` (async submit/notify/query, lookup-and-lock, caller-owned buffers) with Mock, LocalSlab and **iodirectd**-backed adapters, plus a `KvTierManager` that prefix-caches `tier_chunk_tokens`-sized KV chunks (independent of page `block_size`). `engine_demo --tier mock|local|iodirectd` shows cold / warm / shared-prefix requests. CacheGen/CacheBlend, Redis/S3 and async controllers are out of scope for v1.
+
 Details: [`engine/README.md`](engine/README.md).
 
 ## Emulated vs hardware-real

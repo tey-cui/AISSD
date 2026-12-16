@@ -34,6 +34,9 @@ enum class Phase {
   IoStore,
   IoLoad,
   Compute,
+  TierLookup,
+  TierLoad,
+  TierStore,
 };
 
 inline const char* phase_name(Phase p) {
@@ -48,6 +51,12 @@ inline const char* phase_name(Phase p) {
       return "io_load_kv";
     case Phase::Compute:
       return "compute_stub";
+    case Phase::TierLookup:
+      return "tier_lookup";
+    case Phase::TierLoad:
+      return "tier_load_l2";
+    case Phase::TierStore:
+      return "tier_store_l2";
     default:
       return "unknown";
   }
@@ -67,6 +76,10 @@ struct SequenceState {
   // Populated for IO as mapped physical block list (not a vLLM block_table).
   std::vector<uint32_t> block_table;
   uint32_t num_tokens = 0;
+  // Pages [0, restored_pages) were restored from L2 instead of recomputed.
+  uint32_t restored_pages = 0;
+  // Restored pages whose bytes did not match the recomputed pattern.
+  uint32_t verify_failures = 0;
 };
 
 }  // namespace engine
