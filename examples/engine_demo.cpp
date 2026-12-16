@@ -5,6 +5,7 @@
 #include "iodirect/engine/engine.hpp"
 #include "iodirect/engine/tiering/mock_l2_adapter.hpp"
 #include "iodirect/engine/tiering/slab_l2_adapters.hpp"
+#include "iodirect/engine/tiering/storage_manager.hpp"
 #include "iodirect/gpu_sim.hpp"
 #include "iodirect/store.hpp"
 
@@ -28,7 +29,9 @@ void print_banner() {
       << "IO:    KvIoConnector → gpu_sim QueuePair → LocalSlab\n"
       << "Compute: FakeModel (virt-contiguous touch; fake logits)\n"
       << "Tier:   KvTierManager -> L2Adapter (LMCache L2AdapterInterface-like;\n"
-      << "        mock | local | iodirectd) with tier_chunk_tokens != block_size\n\n";
+      << "        mock | local | iodirectd) with tier_chunk_tokens != block_size\n"
+      << "Async:  --tier-mode async = L1 + Store/Prefetch/Eviction controllers\n"
+      << "        (LMCache StorageManager-style); sync = blocking KvTierManager\n\n";
 }
 
 void print_timeline(const iodirect::engine::EngineResult& r) {
@@ -50,6 +53,9 @@ int main(int argc, char** argv) {
   uint32_t max_new = 4;
   std::string tier_kind = "local";  // none | mock | local | iodirectd
   uint32_t tier_chunk_tokens = 0;   // 0 => 2 * block_size
+  std::string tier_mode = "async";  // sync | async (only with --tier != none)
+  uint32_t l1_chunks = 16;
+  int64_t l2_latency_us = 0;
   std::string unix_path;
   std::string tcp_host;
   uint16_t tcp_port = 0;
@@ -63,6 +69,12 @@ int main(int argc, char** argv) {
       tier_kind = argv[++i];
     } else if (a == "--tier-chunk-tokens" && i + 1 < argc) {
       tier_chunk_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (a == "--tier-mode" && i + 1 < argc) {
+      tier_mode = argv[++i];
+    } else if (a == "--l1-chunks" && i + 1 < argc) {
+      l1_chunks = static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (a == "--l2-latency-us" && i + 1 < argc) {
+      l2_latency_us = std::stoll(argv[++i]);
     } else if (a == "--unix" && i + 1 < argc) {
       unix_path = argv[++i];
     } else if (a == "--tcp" && i + 1 < argc) {
@@ -73,6 +85,7 @@ int main(int argc, char** argv) {
     } else if (a == "--help" || a == "-h") {
       std::cout << "Usage: engine_demo [--prompt-len N] [--max-new N]\n"
                    "  [--tier none|mock|local|iodirectd] [--tier-chunk-tokens N]\n"
+                   "  [--tier-mode sync|async] [--l1-chunks N] [--l2-latency-us N]\n"
                    "  [--unix PATH | --tcp HOST:PORT]   (for --tier iodirectd)\n";
       return 0;
     }
@@ -109,6 +122,7 @@ int main(int argc, char** argv) {
   l2cfg.slot_bytes = static_cast<uint64_t>(chunk_tokens / cfg.block_size) *
                      iodirect::engine::block_bytes(cfg);
   l2cfg.capacity_slots = 256;
+  l2cfg.sim_latency_us = l2_latency_us;
 
   std::unique_ptr<iodirect::Store> remote;
   std::shared_ptr<tier::SlotL2Adapter> l2;
@@ -143,8 +157,28 @@ int main(int argc, char** argv) {
               << ", chunk_bytes=" << l2cfg.slot_bytes << ")\n\n";
   }
 
-  iodirect::engine::Engine engine(cfg, l2, tcfg);
+  if (tier_mode != "sync" && tier_mode != "async") {
+    std::cerr << "unknown --tier-mode " << tier_mode << "\n";
+    return 2;
+  }
+  const bool async_tier = l2 && tier_mode == "async";
+  std::shared_ptr<tier::StorageManager> sm;
+  if (async_tier) {
+    tier::StorageManagerConfig scfg;
+    scfg.l1_capacity_chunks = l1_chunks;
+    sm = std::make_shared<tier::StorageManager>(cfg, tcfg, scfg, l2);
+    std::cout << "tier mode: async  L1=" << l1_chunks << " chunks ("
+              << l1_chunks * l2cfg.slot_bytes << " bytes)  L2 latency="
+              << l2_latency_us << " us\n\n";
+  } else if (l2) {
+    std::cout << "tier mode: sync\n\n";
+  }
+
+  iodirect::engine::Engine engine = async_tier
+                                        ? iodirect::engine::Engine(cfg, sm)
+                                        : iodirect::engine::Engine(cfg, l2, tcfg);
   const auto result = engine.run(prompt, max_new);
+  if (sm) sm->flush();
 
   // Second request, same prompt: deferred reclaim reuse + L2 prefix hit.
   const auto result2 = engine.run(prompt, max_new);
@@ -155,6 +189,15 @@ int main(int argc, char** argv) {
     prompt3[i] = (prompt3[i] + 57u) % 100u;
   }
   const auto result3 = engine.run(prompt3, max_new);
+
+  // Async only: drop L1 so the next request is served by an L2 -> L1 prefetch.
+  iodirect::engine::EngineResult result4;
+  if (sm) {
+    sm->flush();
+    sm->l1().evict_lru(sm->l1().capacity_chunks());
+    result4 = engine.run(prompt, max_new);
+    sm->flush();
+  }
 
   print_timeline(l2 ? result2 : result);
 
@@ -184,12 +227,24 @@ int main(int argc, char** argv) {
                 << " reused_tokens=" << r.tier_reused_tokens
                 << " computed_tokens=" << r.tier_computed_tokens
                 << " stored_chunks=" << r.tier_stored_chunks
-                << " verify_failures=" << r.tier_verify_failures << "\n";
+                << " verify_failures=" << r.tier_verify_failures;
+      if (r.tier_async) {
+        std::cout << " l1_hit=" << r.tier_l1_hit_chunks
+                  << " l2_hit=" << r.tier_l2_hit_chunks
+                  << " truncated=" << r.tier_prefetch_truncated;
+      }
+      std::cout << "\n";
     };
     std::cout << "\n---- KV tiering (prefix cache over L2) ----\n";
     line("req1 (cold)         ", result);
     line("req2 (same prompt)  ", result2);
     line("req3 (shared prefix)", result3);
+    if (sm) {
+      line("req4 (L1 dropped)   ", result4);
+      std::cout << "req4 tokens == req1 tokens: "
+                << (result4.output_tokens == result.output_tokens ? "yes" : "NO")
+                << "\n";
+    }
     std::cout << "req2 tokens == req1 tokens: "
               << (result2.output_tokens == result.output_tokens ? "yes" : "NO")
               << "\n";
@@ -200,6 +255,25 @@ int main(int argc, char** argv) {
               << l2->stored_key_count() << " locked=" << l2->locked_key_count()
               << " dup_skips=" << ss.duplicate_skips
               << " capacity_skips=" << ss.capacity_skips << "\n";
+  }
+
+  if (sm) {
+    const auto ss = sm->store().stats();
+    const auto ps = sm->prefetch().stats();
+    const auto ls = sm->l1().stats();
+    std::cout << "StoreController: enqueued=" << ss.enqueued
+              << " tasks=" << ss.tasks_submitted << " completed="
+              << ss.tasks_completed << " failed=" << ss.tasks_failed
+              << " bytes_stored=" << ss.bytes_stored << "\n"
+              << "PrefetchController: requests=" << ps.requests
+              << " l1_hit_chunks=" << ps.l1_hit_chunks
+              << " l2_hit_chunks=" << ps.l2_hit_chunks
+              << " lookup_tasks=" << ps.lookup_tasks
+              << " load_tasks=" << ps.load_tasks << "\n"
+              << "L1: objects=" << sm->l1().object_count()
+              << " locked=" << sm->l1().locked_count()
+              << " evicted=" << ls.evicted << " oom=" << ls.oom << "\n";
+    sm->shutdown();
   }
 
   const auto& st = engine.connector().runtime().stats();

@@ -218,11 +218,12 @@ void SlotL2Adapter::run_store(Task& t) {
         stats_.stored_objects += stored.size();
         res.ok = true;
         res.bytes_transferred = bytes;
+        // Under mu_ so listeners observe stored/deleted in directory order.
+        if (!stored.empty()) notify_stored(stored, bytes);
       }
     }
   }
   sim_delay(bytes);
-  if (!stored.empty()) notify_stored(stored, bytes);
   {
     std::lock_guard<std::mutex> lk(cmu_);
     done_store_.emplace_back(t.id, res);
@@ -337,8 +338,8 @@ size_t SlotL2Adapter::delete_keys(const std::vector<ObjectKey>& keys) {
     }
     bytes_used_ -= std::min(bytes_used_, bytes);
     stats_.deleted += gone.size();
+    if (!gone.empty()) notify_deleted(gone, bytes);
   }
-  if (!gone.empty()) notify_deleted(gone, bytes);
   return gone.size();
 }
 
@@ -362,21 +363,27 @@ void SlotL2Adapter::register_listener(L2AdapterListener* listener) {
   listeners_.push_back(listener);
 }
 
-std::vector<L2AdapterListener*> SlotL2Adapter::listeners_copy() const {
+void SlotL2Adapter::unregister_listener(L2AdapterListener* listener) {
   std::lock_guard<std::mutex> lk(lmu_);
-  return listeners_;
+  listeners_.erase(std::remove(listeners_.begin(), listeners_.end(), listener),
+                   listeners_.end());
 }
 
+// Callbacks run under lmu_ so unregister_listener() waits for in-flight ones.
+// Listeners must be non-blocking and must not (un)register from a callback.
 void SlotL2Adapter::notify_stored(const std::vector<ObjectKey>& keys,
                                   uint64_t bytes) {
-  for (auto* l : listeners_copy()) l->on_keys_stored(keys, bytes);
+  std::lock_guard<std::mutex> lk(lmu_);
+  for (auto* l : listeners_) l->on_keys_stored(keys, bytes);
 }
 void SlotL2Adapter::notify_deleted(const std::vector<ObjectKey>& keys,
                                    uint64_t bytes) {
-  for (auto* l : listeners_copy()) l->on_keys_deleted(keys, bytes);
+  std::lock_guard<std::mutex> lk(lmu_);
+  for (auto* l : listeners_) l->on_keys_deleted(keys, bytes);
 }
 void SlotL2Adapter::notify_accessed(const std::vector<ObjectKey>& keys) {
-  for (auto* l : listeners_copy()) l->on_keys_accessed(keys);
+  std::lock_guard<std::mutex> lk(lmu_);
+  for (auto* l : listeners_) l->on_keys_accessed(keys);
 }
 
 SlotAdapterStats SlotL2Adapter::stats() const {

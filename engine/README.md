@@ -49,10 +49,37 @@ full chunks. Restored pages are verified against the recomputed pattern
 prefix and decode tokens hash every live KV float, so identical output tokens
 imply byte-correct restores.
 
-**Not in v1 (deliberate):** CacheGen/CacheBlend, Redis/S3, L1 object state
-machine + TTL locks, async Store/Prefetch/Eviction controllers (the facade is
-synchronous), non-prefix reuse, multi-rank/multi-group objects. Device KV
-(HBM ↔ storage) stays in `KvIoConnector`; L2 adapters never call gpu_sim.
+### Async tiering (L1 + Store / Prefetch / Eviction controllers)
+
+`Engine(cfg, std::shared_ptr<StorageManager>)` replaces the blocking facade with
+an LMCache `StorageManager`-style pipeline (one `StorageManager` may be shared by
+several engines/threads; do not share an L2 adapter between a `StorageManager`
+and a `KvTierManager`).
+
+| Piece | Role |
+|-------|------|
+| `L1Manager` | host-memory chunk cache with the LMCache object state machine `None -> WriteLocked -> Ready -> ReadLocked(n)`. Locks are **tickets with TTL deadlines** (injectable clock): a lapsed write lock drops the half-written object, a lapsed read lock is released, and a stale ticket never disturbs another holder. `finish_write_and_read` is atomic, `from_l2` loads are not pushed back, only Ready + unlocked + non-store-pending objects are evictable (LRU). |
+| `WaitSet` | portable `poll()` analogue over several `NotifyHandle`s (level-triggered; no eventfd), used by the controller loops |
+| `StoreController` | L1 write listener -> batch by shape `(model_id, chunk_tokens)` -> `reserve_read` (read-lock across the L2 store) -> `submit_store_task`; in-flight byte budget; releases locks only on completion or TTL lapse; coarse errors, real bytes counted |
+| `PrefetchController` | per-request state machine (L1 tentative read-lock -> L2 `lookup_and_lock` for misses -> prefix plan -> `reserve_write` + `submit_load_task` -> finish). Prefix policy, L1 wins over L2, OOM / lost races truncate the prefix (never a gap), `Lock` (returns read-locked views) or `NoLock` (warm L1) modes, request timeout answers early but keeps resources until the adapter finishes |
+| `EvictionController` | L1 high/low watermark LRU, synchronous OOM fallback (`evict_l1_now`), L2 high/low watermark LRU via `delete_keys` (L2 listener tracker; locked keys skipped), optional per-`cache_salt` L2 byte quotas |
+| `StorageManager` | owns the above; `submit_prefetch` / `wait_prefetch` / `retrieve` / `release` / `admit` / `flush` / `shutdown` |
+
+Engine flow: `submit_prefetch` at admission (overlaps with `alloc_reqid` /
+`step`), `wait_prefetch`, `retrieve` (L1 views -> pages, tickets released),
+prefill only the non-restored pages, `admit` new full chunks into L1 (the L2 push
+is asynchronous). `EngineResult::tier_stored_chunks` means *admitted to L1* in
+this mode; `tier_l1_hit_chunks` / `tier_l2_hit_chunks` split the hits.
+
+Known limits: a concurrent cold prefetch of the same key makes the losing
+request truncate its prefix (correct, but hit counts are non-deterministic); the
+L2 LRU tracker does not know keys that were already in the adapter before the
+manager attached; one L2 adapter (no cascade); an L1 object that is never pushed
+stays unevictable until its store attempt completes.
+
+**Not in this version (deliberate):** CacheGen/CacheBlend, Redis/S3, non-prefix
+reuse, multi-rank/multi-group objects, multi-adapter L2 cascade. Device KV
+(HBM <-> storage) stays in `KvIoConnector`; L2 adapters never call gpu_sim.
 
 Related page-manager fix landed with this slice: a page becomes *live*
 (zero-filled) when `step()` first covers it, and compute/IO use the live span
@@ -75,7 +102,11 @@ engine/include/iodirect/engine/
     l2_adapter.hpp     L2Adapter contract
     slot_l2_adapter.hpp  shared worker/directory/lock implementation
     mock_l2_adapter.hpp / slab_l2_adapters.hpp   Mock, LocalSlab, iodirectd
-    kv_tier_manager.hpp  chunk packing + prefix lookup/retrieve/store
+    kv_tier_manager.hpp  sync facade: chunk packing + prefix lookup/retrieve/store
+    l1_manager.hpp       L1 state machine + TTL tickets + LRU
+    store_/prefetch_/eviction_controller.hpp   async controllers
+    storage_manager.hpp  owns L1 + controllers; engine-facing async API
+    chunking.hpp         shared chunk-key helper
 ```
 
 ## Build & run
@@ -85,11 +116,13 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DIODIRE
 cmake --build build -j --target engine_demo test_engine windows_demo
 ./build/examples/engine_demo --prompt-len 80 --max-new 4          # tier=local
 ./build/examples/engine_demo --tier mock --tier-chunk-tokens 48
+./build/examples/engine_demo --tier mock --l2-latency-us 20000      # async (default), shows L1 vs L2 hits
+./build/examples/engine_demo --tier local --tier-mode sync          # blocking KvTierManager
 ./build/examples/engine_demo --tier none                           # no L2
 # real iodirectd as L2:
 ./build/server/iodirectd --unix /tmp/iodirect.sock &
 ./build/examples/engine_demo --tier iodirectd --unix /tmp/iodirect.sock
-ctest --test-dir build --output-on-failure   # test_engine, test_tiering_l2, test_tiering_engine, ...
+ctest --test-dir build --output-on-failure   # test_engine, test_tiering_l2, test_tiering_engine, test_tiering_l1, test_tiering_controllers, test_tiering_async_engine
 ```
 
 Windows (LocalSlab, no server):

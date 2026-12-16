@@ -8,6 +8,7 @@
 #include "iodirect/engine/kv_connector.hpp"
 #include "iodirect/engine/kv_page_manager.hpp"
 #include "iodirect/engine/tiering/kv_tier_manager.hpp"
+#include "iodirect/engine/tiering/storage_manager.hpp"
 #include "iodirect/engine/types.hpp"
 
 #include <cstdint>
@@ -38,6 +39,12 @@ struct EngineResult {
   uint32_t tier_computed_tokens = 0;   // prompt tokens prefilled this run
   uint32_t tier_stored_chunks = 0;     // new chunks written to L2
   uint32_t tier_verify_failures = 0;   // restored pages that mismatched
+  // Async (StorageManager) mode only:
+  bool tier_async = false;
+  uint32_t tier_l1_hit_chunks = 0;     // restored from L1 (no L2 access)
+  uint32_t tier_l2_hit_chunks = 0;     // restored via async L2 -> L1 load
+  uint32_t tier_prefetch_truncated = 0;
+  // tier_stored_chunks counts chunks admitted to L1 (L2 push is async).
 };
 
 class Engine {
@@ -47,6 +54,9 @@ class Engine {
   explicit Engine(ModelConfig cfg = {},
                   std::shared_ptr<tiering::L2Adapter> l2 = nullptr,
                   tiering::TieringConfig tcfg = {});
+  // Async tiering: L1 + Store/Prefetch/Eviction controllers. The manager may
+  // be shared by several engines (thread-safe); `sm` must outlive this Engine.
+  Engine(ModelConfig cfg, std::shared_ptr<tiering::StorageManager> sm);
 
   EngineResult run(const std::vector<uint32_t>& prompt_tokens,
                    uint32_t max_new_tokens = 4);
@@ -55,6 +65,7 @@ class Engine {
   KvIoConnector& connector() { return connector_; }
   KvPageManager& pages() { return pages_; }
   tiering::KvTierManager* tier() { return tier_.get(); }
+  tiering::StorageManager* storage() { return storage_.get(); }
 
  private:
   ModelConfig cfg_;
@@ -62,6 +73,7 @@ class Engine {
   KvIoConnector connector_;
   FakeModel model_;
   std::unique_ptr<tiering::KvTierManager> tier_;
+  std::shared_ptr<tiering::StorageManager> storage_;
   uint32_t next_seq_id_ = 1;
 };
 

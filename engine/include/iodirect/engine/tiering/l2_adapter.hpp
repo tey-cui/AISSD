@@ -62,6 +62,8 @@ class L2Adapter {
   virtual AdapterUsage get_usage() const = 0;
   virtual MemoryTags get_memory_tags() const = 0;
   virtual void register_listener(L2AdapterListener* listener) = 0;
+  // Blocks until any in-flight callback to `listener` has returned.
+  virtual void unregister_listener(L2AdapterListener* listener) = 0;
 
   // Stop workers. Pending tasks are dropped; later submit_* throws.
   virtual void close() = 0;

@@ -95,6 +95,7 @@ class SlotL2Adapter : public L2Adapter {
   AdapterUsage get_usage() const override;
   MemoryTags get_memory_tags() const override;
   void register_listener(L2AdapterListener* listener) override;
+  void unregister_listener(L2AdapterListener* listener) override;
   void close() override;
 
   // Introspection (tests / demos).
@@ -134,7 +135,6 @@ class SlotL2Adapter : public L2Adapter {
   void notify_stored(const std::vector<ObjectKey>& keys, uint64_t bytes);
   void notify_deleted(const std::vector<ObjectKey>& keys, uint64_t bytes);
   void notify_accessed(const std::vector<ObjectKey>& keys);
-  std::vector<L2AdapterListener*> listeners_copy() const;
 
   const SlotL2Config cfg_;
   std::unique_ptr<SlotBackend> backend_;
